@@ -1,0 +1,13 @@
+/build/
+/vendor/
+/.vs/
+*.user
+*.dll
+*.exe
+*.obj
+*.pdb
+*.zip
+*.nif
+*.dds
+*.hkx
+*.esp
