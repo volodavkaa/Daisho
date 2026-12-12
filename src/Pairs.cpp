@@ -87,6 +87,8 @@ Patch parse(const fs::path& path, const std::string& name) {
         auto k = entry.Key();
         if (k != L"1H" && k != L"2H" && k != L"model" && k != L"priority")
             throw std::invalid_argument("unknown field " + to_string(k));
+        if ((k == L"1H" || k == L"2H") && entry.Value().ValueType() != JsonValueType::String)
+            throw std::invalid_argument("expected one 1H and one 2H string, arrays are unsupported");
         if (k == L"priority" && entry.Value().ValueType() != JsonValueType::Number)
             throw std::invalid_argument("priority must be a number");
         if (k == L"model" && entry.Value().ValueType() != JsonValueType::String)
@@ -103,33 +105,8 @@ Patch parse(const fs::path& path, const std::string& name) {
             throw std::invalid_argument(label + " " + e.what());
         }
     };
-    auto array = [&](const wchar_t* key) {
-        return obj.HasKey(key) && obj.GetNamedValue(key).ValueType() == JsonValueType::Array;
-    };
-    const bool sameOne = array(L"1H"), sameTwo = array(L"2H");
-    if (sameOne || sameTwo) {
-        if (obj.HasKey(L"1H") && obj.HasKey(L"2H"))
-            throw std::invalid_argument("use one array or two individual strings, never both");
-        const std::string label = sameOne ? "1H" : "2H";
-        const auto items = obj.GetNamedArray(sameOne ? L"1H" : L"2H");
-        if (items.Size() != 2) throw std::invalid_argument(label + " requires exactly two weapons");
-        auto slot = [&](unsigned index) {
-            const auto field = label + "[" + std::to_string(index) + "]";
-            if (items.GetAt(index).ValueType() != JsonValueType::String)
-                throw std::invalid_argument(field + " must be a string");
-            try {
-                return parseRef(to_string(items.GetStringAt(index)));
-            } catch (const std::invalid_argument& e) {
-                throw std::invalid_argument(field + " " + e.what());
-            }
-        };
-        p.one = slot(0);
-        p.two = slot(1);
-        p.layout = sameOne ? Layout::bothOneHanded : Layout::bothTwoHanded;
-    } else {
-        p.one = readRef(L"1H", "1H");
-        p.two = readRef(L"2H", "2H");
-    }
+    p.one = readRef(L"1H", "1H");
+    p.two = readRef(L"2H", "2H");
     if (lower(p.one.plugin) == lower(p.two.plugin) && p.one.local == p.two.local)
         throw std::invalid_argument("identical weapons");
     if (obj.HasKey(L"priority")) {

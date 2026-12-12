@@ -43,6 +43,7 @@ class Runtime final : public RE::BSTEventSink<RE::InputEvent*>,
     Display display;
     std::atomic_bool dirty{true};
     std::atomic_bool gearMenu{false};
+    std::atomic<RE::FormID> menuEquip{};
     std::atomic_bool refreshQueued{false};
     using GraphSource = RE::BSTEventSource<RE::BSAnimationGraphEvent>;
     std::atomic<GraphSource*> drawEvent{};
@@ -96,16 +97,15 @@ class Runtime final : public RE::BSTEventSink<RE::InputEvent*>,
 
     static Weapon* resolve(RE::TESDataHandler& data, const Patch& patch, Item slot) {
         const auto& ref = slot == Item::one ? patch.one : patch.two;
-        const bool two = twoHanded(patch.layout, slot);
-        const auto context = std::format("{} {}{} {}|0x{:X} - ", patch.file, two ? "2H" : "1H",
-            patch.layout == Layout::mixed ? "" : (slot == Item::one ? "[0]" : "[1]"), ref.plugin, ref.local);
+        const bool two = slot == Item::two;
+        const auto context = std::format("{} {} {}|0x{:X} - ", patch.file, two ? "2H" : "1H", ref.plugin, ref.local);
         auto* plugin = data.LookupModByName(ref.plugin);
         if (!plugin) report(context + "plugin not loaded");
         else if (!ref.validFor(plugin->IsLight())) report(context + "invalid local ID for plugin type");
         else {
             auto* w = data.LookupForm<Weapon>(ref.local, ref.plugin);
             if (!w) report(context + "WEAP record not found");
-            else if (two ? w->IsTwoHandedSword() : w->IsOneHandedSword()) return w;
+            else if (matchesSlot(*w, slot)) return w;
             else report(context + (two ? "expected TwoHandSword" : "expected OneHandSword"));
         }
         return nullptr;
@@ -171,7 +171,8 @@ class Runtime final : public RE::BSTEventSink<RE::InputEvent*>,
         const auto* before = session.active;
         const auto prior = session.control.phase;
         const bool queued = session.queued();
-        auto action = session.step({current, left, pose, now, pressed, closed, dirty.exchange(false), blocked},
+        const auto picked = closed ? menuEquip.exchange(0) : 0u;
+        auto action = session.step({current, left, pose, now, pressed, closed, dirty.exchange(false), blocked, picked},
                                    view, [&](Weapon* w) { return inventory.owns(w); });
         const auto& control = session.control;
         static constexpr std::string_view actions[]{"none","equip","lower","draw","ready","stop"};
@@ -192,9 +193,8 @@ class Runtime final : public RE::BSTEventSink<RE::InputEvent*>,
             return;
         }
         const auto& pair = session.active->weapons;
-        const auto layout = session.active->layout;
-        const auto hands = readHands(current, left, id(pair[0]), id(pair[1]), layout);
-        signal->value = static_cast<float>(animationSignal(layout, hands.right));
+        const auto hands = readHands(current, left, id(pair[0]), id(pair[1]));
+        signal->value = static_cast<float>(animationSignal(hands.right));
         switch (action) {
         case Action::lower:
         case Action::equip: {
@@ -235,7 +235,10 @@ class Runtime final : public RE::BSTEventSink<RE::InputEvent*>,
     Result ProcessEvent(const RE::TESEquipEvent* e, RE::BSTEventSource<RE::TESEquipEvent>*) override {
         if (e && e->actor.get() == RE::PlayerCharacter::GetSingleton()) {
             dirty = true;
-            if (session.catalog.contains(e->baseObject)) queueRefresh();
+            if (session.catalog.contains(e->baseObject)) {
+                if (e->equipped && gearMenu) menuEquip = e->baseObject;
+                queueRefresh();
+            }
         }
         return nextEvent;
     }
@@ -269,6 +272,7 @@ public:
         warnings.clear();
         clock = {};
         gearMenu = false;
+        menuEquip = 0;
         dirty = true;
         running = active && signal && session.catalog.size();
         diagnostics.trace(active ? "Game loaded" : "Loading game");
@@ -276,7 +280,7 @@ public:
     void init() {
         if (auto folder = SKSE::log::log_directory(); !folder || !diagnostics.open(*folder / "Daisho.log"))
             report("cannot open Daisho.log, console diagnostics only");
-        diagnostics.write("INFO", "Daisho 1.0 Skyrim " + REL::Module::get().version().string());
+        diagnostics.write("INFO", "Daisho 1.2 Skyrim " + REL::Module::get().version().string());
         auto* data = RE::TESDataHandler::GetSingleton();
         auto* input = RE::BSInputDeviceManager::GetSingleton();
         auto* source = RE::ScriptEventSourceHolder::GetSingleton();
@@ -297,7 +301,7 @@ public:
                 diagnostics.write("INFO", std::format("{} priority {} outer={:08X} inner={:08X}", patch.file,
                     patch.priority, id(one), id(two)));
         }
-        report(std::format("1.0 loaded {} pair(s)", session.catalog.size()), false);
+        report(std::format("1.2 loaded {} pair(s)", session.catalog.size()), false);
         if (!session.catalog.size()) return report("install a JSON patch in SKSE/Plugins/Daisho/Pairs");
         source->AddEventSink<RE::TESEquipEvent>(this);
         source->AddEventSink<RE::TESContainerChangedEvent>(this);

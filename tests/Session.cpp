@@ -34,12 +34,7 @@ struct Run {
         ++attempts;
         return attempts <= fails ? status : Shown::ok;
     }
-    Run(Layout layout=Layout::mixed) {
-        if (layout!=Layout::mixed) {
-            a.two=b.two=layout==Layout::bothTwoHanded;
-            assert(session.catalog.add(Patch{"ab",{},{},"",0,layout},&a,&b));
-            return;
-        }
+    Run() {
         assert(session.catalog.add(Patch{"ab",{},{},"",5},&a,&b));
         assert(session.catalog.add(Patch{"ac",{},{},"",2},&a,&c));
     }
@@ -61,9 +56,8 @@ struct Run {
 };
 
 void onePress() {
-    for (auto layout : {Layout::mixed,Layout::bothOneHanded,Layout::bothTwoHanded})
     for (unsigned first : {1u,2u}) for (int dt : {7,16,33,67}) {
-        Run r(layout);
+        Run r;
         r.f.right=first;
         r.tick();
         r.f.pose=Pose::drawing;
@@ -127,7 +121,7 @@ void onePress() {
     }
     Run bad; bad.fails=1; bad.tick(Action::none,true); bad.tick();
     assert(bad.active()=="ac" && !bad.session.queued());
-    std::cout << "G buffer OK: 3 layouts, both directions, 4 rates, grip, manual draw/return, menu, cancellation\n";
+    std::cout << "G buffer OK: 1H + 2H, both directions, 4 rates, grip, manual draw/return, menu, cancellation\n";
 }
 
 void lostCommand() {
@@ -166,45 +160,47 @@ void lostCommand() {
     std::cout << "G retries OK: lower/equip/draw, bounded, no replay after progress, menu or inventory loss\n";
 }
 
+void manualSelection() {
+    // Одна 1H входить до двох пар з різними 2H. G зберігає комплект,
+    // а новий ручний вибір 1H перевіряє пріоритети знову.
+    for (unsigned gap : {0u,unarmed,1u}) {
+        Run r;
+        r.f.right=r.f.left=3; r.tick();
+        assert(r.active()=="ac");
+        r.tick(Action::equip,true);
+        r.f.right=1; r.f.left=0; r.tick(Action::ready);
+        r.tick(Action::none,false,true); r.tick(Action::none,false,false,3500);
+        assert(r.active()=="ac");
+        r.f.menuEquip=1;
+        r.tick(Action::none,false,true); r.f.menuEquip=0;
+        assert(r.active()=="ab");
+        r.f.right=r.f.left=3; r.tick(Action::none,false,true);
+        assert(r.active()=="ac");
+        r.f.right=gap; r.f.left=0; r.tick(Action::none,false,true);
+        r.f.right=1; r.tick();
+        assert(r.active()=="ab");
+        r.owned.erase(2); r.f.dirty=true; r.tick();
+        assert(r.active()=="ac");
+        r.owned.erase(3); r.f.dirty=true; r.tick();
+        assert(!r.session.active);
+        r.owned.insert(2); r.f.dirty=true; r.tick();
+        assert(r.active()=="ab");
+    }
+    // При переході на 2H ліва рука іноді оновлюється першою.
+    Run r;
+    r.tick(); r.tick(Action::equip,true);
+    r.f.left=2; r.tick();
+    r.f.right=2; r.tick(Action::ready);
+    assert(r.active()=="ab");
+    std::cout<<"Manual selection OK: 1H + 2H, G, menu, transient slots and fallback\n";
+}
+
 int main() {
+    manualSelection();
     onePress();
     lostCommand();
-    static_assert(animationSignal(Layout::mixed,Item::one)==1 && animationSignal(Layout::mixed,Item::two)==2);
-    static_assert(animationSignal(Layout::bothOneHanded,Item::two)==3);
-    static_assert(animationSignal(Layout::bothTwoHanded,Item::one)==4);
-    for (auto layout : {Layout::bothOneHanded,Layout::bothTwoHanded}) {
-        const bool two=layout==Layout::bothTwoHanded;
-        for (unsigned first : {1u,2u}) for (bool drawn : {false,true}) {
-            Run r(layout);
-            unsigned second = 3-first;
-            r.f.right=first; r.f.left=two ? first : 0;
-            r.f.pose=drawn ? Pose::up : Pose::down;
-            r.tick();
-            assert(r.active()=="ab");
-            r.tick(drawn ? Action::lower : Action::equip,true);
-            if (drawn) {
-                r.f.pose=Pose::lowering; r.tick();
-                r.f.pose=Pose::down; r.tick(Action::equip);
-            }
-            r.f.right=0; r.tick();
-            if (two) {
-                r.f.left=second; r.tick();
-                r.f.right=second; r.f.left=first; r.tick();
-            }
-            r.f.right=second; r.f.left=two ? second : 0;
-            r.tick(drawn ? Action::draw : Action::ready);
-            if (drawn) {
-                r.f.pose=Pose::drawing; r.tick();
-                r.f.pose=Pose::up; r.tick(Action::ready);
-            }
-            assert(r.session.control.selected==(second==1 ? Item::one : Item::two));
-            assert(animationSignal(layout,r.session.control.selected)==(two ? (second==1?4:2) : (second==1?1:3)));
-            r.f.right=unarmed; r.tick(Action::none,false,true);
-            r.f.right=second; r.tick(); assert(r.active()=="ab");
-            r.f.left=two ? first : second; r.tick(); assert(!r.session.active);
-        }
-    }
-    std::cout << "Same-type switching OK: both ways, drawn, sheathed, staggered slots, OAR, menu\n";
+    static_assert(animationSignal(Item::one)==1 && animationSignal(Item::two)==2);
+    static_assert(animationSignal(Item::other)==0 && animationSignal(Item::none)==0);
     for (unsigned gap : {0u,unarmed,1u}) for (auto left : {0u,2u,99u}) {
         Run r;
         r.f.right=3; r.tick();

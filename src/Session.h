@@ -25,6 +25,7 @@ struct Frame {
     Pose pose;
     std::int64_t ms;
     bool pressed{}, closed{}, dirty{}, inputBlocked{};
+    std::uint32_t menuEquip{};
 };
 
 enum class Shown { ok, unavailable, badModel };
@@ -50,6 +51,7 @@ private:
     std::unordered_map<const Pair*, Retry> failures;
     std::int64_t checkAt{}, skeletonRetry{};
     std::uint32_t observed{};
+    std::uint32_t lastRight{}, menuTarget{};
     std::uint32_t queuedRight{};
     std::int64_t queuedUntil{};
 
@@ -63,6 +65,7 @@ public:
         control = {};
         queuedRight = 0;
         observed = 0;
+        lastRight = menuTarget = 0;
         checkAt = 0;
     }
     template<class View>
@@ -87,6 +90,12 @@ public:
         if (!active && f.left && f.left != unarmed && f.left != f.right) return cancel();
         if (f.ms < skeletonRetry) return Action::none;
 
+        // Саме відкриття меню не змінює пару. Пам'ятаємо останній непорожній
+        // слот, якщо права рука оновиться через кілька кадрів після закриття.
+        if (f.closed) menuTarget = f.menuEquip;
+        const bool manual = active && !empty && (recovery || control.phase == Phase::idle) &&
+                            (menuTarget == f.right || (lastRight && lastRight != f.right));
+        if (!empty && (manual || !recovery)) menuTarget = 0;
         if (f.closed || f.inputBlocked || queuedRight != f.right || f.ms >= queuedUntil)
             queuedRight = 0;
         const bool stable = f.pose == Pose::down || f.pose == Pose::up;
@@ -94,7 +103,7 @@ public:
                               !view.waitingForGrip(control.selected, f.pose);
         const bool beforeEquip = control.phase == Phase::lowering && f.pose == Pose::down;
         bool pressed = f.pressed;
-        bool rescan = f.dirty || f.closed || f.right != observed || f.pressed || beforeEquip ||
+        bool rescan = manual || f.dirty || f.closed || f.right != observed || f.pressed || beforeEquip ||
                       dispatch || control.retryDue(f.ms) || f.ms >= checkAt;
         for (;;) {
             if (rescan) {
@@ -102,12 +111,13 @@ public:
                     auto it = failures.find(&pair);
                     return it == failures.end() || f.ms >= it->second.at;
                 };
-                auto* next = catalog.select(f.right, active, between, owns, available);
+                auto* next = catalog.select(f.right, manual ? nullptr : active, between, owns, available);
                 if (next != active) {
                     clear(view);
                     active = next;
                 }
                 observed = f.right;
+                if (!empty) lastRight = f.right;
                 checkAt = f.ms + (active ? 3000 : 1000);
                 if (!active) {
                     for (const auto& [pair, retry] : failures)
@@ -116,21 +126,15 @@ public:
             }
             if (!active) return Action::none;
             auto* const* w = active->weapons;
-            const auto hands = readHands(f.right, f.left, w[0]->GetFormID(), w[1]->GetFormID(), active->layout);
+            const auto hands = readHands(f.right, f.left, w[0]->GetFormID(), w[1]->GetFormID());
 
-            // Skyrim інколи звільняє лівий слот 2H на кадр пізніше від правого.
-            // Чекаємо лише на попередню 2H. Щит і закляття одразу зупиняють зміну.
+            // При переході 1H ↔ 2H ліва рука може оновитися раніше
+            // або пізніше правої. Чекаємо лише на 2H поточної пари.
             if (!hands.freeLeft && !recovery) {
-                if (switching && f.ms < control.deadline) {
-                    auto pending = [&](Item slot) {
-                        return twoHanded(active->layout, slot) && f.left == w[slot == Item::two]->GetFormID();
-                    };
-                    // Слоти двох 2H можуть оновитися в будь-якому порядку.
-                    if (pending(control.previous) || pending(control.selected)) {
-                        if (empty || hands.right == control.selected || pending(control.selected))
-                            control.motionStarted = true;
-                        return Action::none;
-                    }
+                if (switching && f.ms < control.deadline && f.left == w[1]->GetFormID()) {
+                    if (empty || hands.right == control.selected || control.selected == Item::two)
+                        control.motionStarted = true;
+                    return Action::none;
                 }
                 return cancel();
             }

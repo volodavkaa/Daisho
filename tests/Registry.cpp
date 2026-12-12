@@ -53,24 +53,17 @@ int main() {
     write("bad7.json", R"({"1H":"A.esm|800","2H":"B.esp|802","typo":1})");
     write("bad8.json", R"({"1H":"A.esm|800","2H":"B.esp|802","model":2})");
     const auto patches = loadPatches(dir);
-    const auto same = loadPatches("patches/KitsuneSameType/SKSE/Plugins/Daisho/Pairs");
-    assert(same.valid.size()==2 && same.errors.empty());
-    Weapon outer1{0x800}, inner1{0x806}, outer2{0x802,true}, inner2{0x808,true};
-    Registry<Weapon> pairs;
-    auto& ones = same.valid[0];
-    auto& twos = same.valid[1];
-    assert(ones.layout==Layout::bothOneHanded && twos.layout==Layout::bothTwoHanded);
-    assert(ones.one.local==outer1.id && ones.two.local==inner1.id);
-    assert(twos.one.local==outer2.id && twos.two.local==inner2.id);
-    assert(!pairs.add(ones,&outer1,&outer2) && !pairs.add(twos,&outer1,&inner2));
-    assert(pairs.add(ones,&outer1,&inner1) && pairs.add(twos,&outer2,&inner2));
-    for (auto* first : {&outer1,&outer2}) {
-        auto* pair = pairs.select(first->id, nullptr, false, all);
-        assert(pair && pair == pairs.select(pair->weapons[1]->id, nullptr, false, all));
-        assert(!pairs.select(first->id,pair,false,[&](Weapon* w){return w==first;}));
-    }
+    // Плагін може мати валідні ID, але обидва записи одного типу.
+    Weapon extra1{0x806}, extra2{0x808,true};
+    Registry<Weapon> strict;
+    assert(!strict.add(bamboo,&k1,&extra1));
+    assert(!strict.add(bamboo,&k2,&extra2));
+    assert(!strict.add(bamboo,&k2,&k1));
+    assert(strict.size()==0);
     fs::create_directories(dir/"same");
-    for (auto invalid : {R"({"1H":[]})", R"({"2H":["A.esp|800"]})",
+    for (auto invalid : {R"({"1H":["BambooKitsune.esp|0x800","BambooKitsune.esp|0x806"],"priority":10})",
+                        R"({"2H":["BambooKitsune.esp|0x802","BambooKitsune.esp|0x808"],"priority":10})",
+                        R"({"1H":[]})", R"({"2H":["A.esp|800"]})",
                         R"({"1H":["A.esp|800","A.esp|801","A.esp|802"]})",
                         R"({"2H":["A.esp|800","a.esp|0800"]})",
                         R"({"1H":["A.esp|800",1]})",
@@ -80,7 +73,19 @@ int main() {
         auto failed = loadPatches(dir/"same");
         assert(failed.valid.empty() && failed.errors.size()==1);
     }
-    std::cout << "Same-type JSON OK: both layouts, type checks, seven invalid arrays\n";
+    std::cout << "Only 1H + 2H: rejected both legacy pairs, wrong types and invalid arrays\n";
+    fs::create_directories(dir/"upgrade");
+    write("upgrade/KitsuneDouble1H.json",R"({"1H":["BambooKitsune.esp|0x800","BambooKitsune.esp|0x806"],"priority":10})");
+    write("upgrade/KitsuneDouble2H.json",R"({"2H":["BambooKitsune.esp|0x802","BambooKitsune.esp|0x808"],"priority":10})");
+    write("upgrade/BambooKitsune.json",R"({"1H":"BambooKitsune.esp|0x800","2H":"BambooKitsune.esp|0x802"})");
+    auto upgrade=loadPatches(dir/"upgrade");
+    assert(upgrade.errors.size()==2 && upgrade.valid.size()==1);
+    assert(upgrade.valid.front().file=="BambooKitsune.json");
+    assert(strict.add(upgrade.valid.front(),&k1,&k2));
+    assert(strict.select(k1.id,nullptr,false,all)==strict.select(k2.id,nullptr,false,all));
+    assert(!strict.select(k1.id,nullptr,false,[&](Weapon* w){return w!=&k2;}));
+    assert(!strict.select(k2.id,nullptr,false,[&](Weapon* w){return w!=&k1;}));
+    std::cout << "Upgrade OK: skipped two legacy patches and kept the mixed pair\n";
     auto defaults = loadPatches(dir, "config/settings.json");
     assert(defaults.errors.size() == 8 && defaults.settings.matches(false,34));
     assert(!defaults.settings.matches(true,34) && !defaults.settings.matches(false,0));

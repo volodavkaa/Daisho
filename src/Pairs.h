@@ -18,7 +18,6 @@ struct Patch {
     FormRef one, two;
     std::string model;
     int priority{};
-    Layout layout{Layout::mixed};
 };
 struct Settings {
     unsigned keyboard{34}; // DirectInput G
@@ -35,6 +34,12 @@ struct Patches {
 };
 Patches loadPatches(const std::filesystem::path& folder, const std::filesystem::path& settings = {});
 
+template<class Weapon>
+bool matchesSlot(const Weapon& weapon, Item slot) {
+    return (slot == Item::one && weapon.IsOneHandedSword()) ||
+           (slot == Item::two && weapon.IsTwoHandedSword());
+}
+
 // Порядок додавання задає пріоритет. Обидва предмети ведуть до одного запису.
 template<class Weapon>
 class Registry {
@@ -43,7 +48,6 @@ public:
         Weapon* weapons[2];
         std::string model;
         std::string file;
-        Layout layout;
     };
 private:
     std::vector<Pair> pairs;
@@ -51,12 +55,10 @@ private:
 public:
     bool add(const Patch& patch, Weapon* one, Weapon* two) {
         if (!one || !two || one->GetFormID() == two->GetFormID()) return false;
-        auto matches = [&](Weapon* w, Item slot) {
-            return twoHanded(patch.layout, slot) ? w->IsTwoHandedSword() : w->IsOneHandedSword();
-        };
-        if (!matches(one, Item::one) || !matches(two, Item::two)) return false;
+        if (!matchesSlot(*one, Item::one) || !matchesSlot(*two, Item::two))
+            return false;
         const auto index = pairs.size();
-        pairs.push_back({{one, two}, patch.model, patch.file, patch.layout});
+        pairs.push_back({{one, two}, patch.model, patch.file});
         for (auto* weapon : {one, two}) byID[weapon->GetFormID()].push_back(index);
         return true;
     }
@@ -77,9 +79,9 @@ public:
         if (active && (between || active->weapons[0]->GetFormID() == right ||
                       active->weapons[1]->GetFormID() == right) && complete(*active)) return active;
         const auto found = byID.find(right);
-        if (found != byID.end())
-            for (auto i : found->second)
-                if (complete(pairs[i])) return &pairs[i];
+        if (found == byID.end()) return nullptr;
+        for (auto i : found->second)
+            if (complete(pairs[i])) return &pairs[i];
         return nullptr;
     }
 };

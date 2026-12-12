@@ -139,8 +139,9 @@ static void replay(const char* filename) {
     int frame, marker;
     float gap, angle, y;
     while (in >> sex >> kind >> frame >> marker >> gap >> angle >> y) {
+        assert(kind=="1H" || kind=="2H");
         auto& t = traces[sex+kind];
-        t.item = kind=="1H" || kind=="2hc" ? Item::one : Item::two;
+        t.item = kind=="1H" ? Item::one : Item::two;
         t.marker = marker;
         assert(frame == static_cast<int>(t.samples.size()));
         t.samples.push_back({gap*gap, std::cos(angle * std::numbers::pi_v<float>/180.f), y});
@@ -150,7 +151,7 @@ static void replay(const char* filename) {
     for (const auto& [name,t] : traces) {
         shifted+=shiftedReplay(t);
         skipped+=skippedReplay(t);
-        const bool oneHanded = name.ends_with("1H") || name.ends_with("1hm");
+        const bool oneHanded = name.ends_with("1H");
         assert(t.samples.size() == (oneHanded ? 87u : 101u));
         for (int stride : {1,2,3,4}) for (int start=0; start<stride; ++start)
             for (bool early : {false,true}) for (auto place : {belt,hand,unknown}) {
