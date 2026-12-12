@@ -53,8 +53,55 @@ int main() {
     write("bad7.json", R"({"1H":"A.esm|800","2H":"B.esp|802","typo":1})");
     write("bad8.json", R"({"1H":"A.esm|800","2H":"B.esp|802","model":2})");
     const auto patches = loadPatches(dir);
+    const auto same = loadPatches("patches/KitsuneSameType/SKSE/Plugins/Daisho/Pairs");
+    assert(same.valid.size()==2 && same.errors.empty());
+    Weapon outer1{0x800}, inner1{0x806}, outer2{0x802,true}, inner2{0x808,true};
+    Registry<Weapon> pairs;
+    auto& ones = same.valid[0];
+    auto& twos = same.valid[1];
+    assert(ones.layout==Layout::bothOneHanded && twos.layout==Layout::bothTwoHanded);
+    assert(ones.one.local==outer1.id && ones.two.local==inner1.id);
+    assert(twos.one.local==outer2.id && twos.two.local==inner2.id);
+    assert(!pairs.add(ones,&outer1,&outer2) && !pairs.add(twos,&outer1,&inner2));
+    assert(pairs.add(ones,&outer1,&inner1) && pairs.add(twos,&outer2,&inner2));
+    for (auto* first : {&outer1,&outer2}) {
+        auto* pair = pairs.select(first->id, nullptr, false, all);
+        assert(pair && pair == pairs.select(pair->weapons[1]->id, nullptr, false, all));
+        assert(!pairs.select(first->id,pair,false,[&](Weapon* w){return w==first;}));
+    }
+    fs::create_directories(dir/"same");
+    for (auto invalid : {R"({"1H":[]})", R"({"2H":["A.esp|800"]})",
+                        R"({"1H":["A.esp|800","A.esp|801","A.esp|802"]})",
+                        R"({"2H":["A.esp|800","a.esp|0800"]})",
+                        R"({"1H":["A.esp|800",1]})",
+                        R"({"1H":["A.esp|800","B.esp|800"],"2H":"C.esp|800"})",
+                        R"({"1H":["A.esp|800","A.esp|802"],"2H":[]})"}) {
+        write("same/mixed.json",invalid);
+        auto failed = loadPatches(dir/"same");
+        assert(failed.valid.empty() && failed.errors.size()==1);
+    }
+    std::cout << "Same-type JSON OK: both layouts, type checks, seven invalid arrays\n";
+    auto defaults = loadPatches(dir, "config/settings.json");
+    assert(defaults.errors.size() == 8 && defaults.settings.matches(false,34));
+    assert(!defaults.settings.matches(true,34) && !defaults.settings.matches(false,0));
+    write("input.txt", R"({"keyboard":0,"gamepad":"DPadLeft","debug":true})");
+    auto input = loadPatches(dir,dir/"input.txt");
+    assert(input.errors.size()==8 && input.settings.debug && input.settings.matches(true,4));
+    assert(!input.settings.matches(false,34) && !input.settings.matches(false,4));
+    write("input.txt", R"({"keyboard":35,"gamepad":"Y"})");
+    input = loadPatches(dir,dir/"input.txt");
+    assert(input.settings.matches(false,35) && input.settings.matches(true,32768));
+    for (auto bad : {R"({"keyboard":256})", R"({"keyboard":1.5})", R"({"gamepad":"bad"})",
+                     R"({"keyboard":-1})", R"({"debug":1})", R"({"typo":0})"}) {
+        write("input.txt",bad);
+        input = loadPatches(dir,dir/"input.txt");
+        assert(input.errors.size()==9 && input.valid.size()==4 && input.settings.matches(false,34));
+    }
     for (auto& e : patches.errors) std::cout << e << '\n';
     assert(patches.errors.size() == 8 && patches.valid.size() == 4);
+    const std::set<std::string> errors(patches.errors.begin(),patches.errors.end());
+    assert(errors.contains("bad8.json: model must be a string"));
+    assert(errors.contains("bad2.json: 2H missing or not a string"));
     auto& p = patches.valid;
     assert(p[0].model == "Daisho\\Mod\\Flow.nif" && p[0].priority == 1 && p[0].two.local == 0x805);
     assert(p[1].file == "A.json" && p[1].one.local == 0x800 && p[1].two.plugin == "B.esp");

@@ -23,27 +23,42 @@ class DrawSync {
     Item item = Item::none;
     Pose previous = Pose::down;
     bool holding = false;
-    float best = 100.f;
+    float best = std::numeric_limits<float>::infinity();
+    float bestAlong{};
+    bool approaching{};
+    bool retryMarker{};
     std::int64_t lastSample = 0;
     std::int64_t elapsed = 0;
 
+    void resetApproach() {
+        best = std::numeric_limits<float>::infinity();
+        approaching = retryMarker = false;
+        elapsed = 0;
+    }
+
 public:
     bool fallback = false;
+    bool usedMarker = false;
+    std::int64_t elapsedMs() const { return elapsed; }
+    float closestScore() const { return best; }
+    bool onBelt(Item right) const { return member(right) && item == right && !holding; }
 
     // kDrawn інколи надходить раніше за захват. Не дозволяємо другій G
     // почати повернення катани, поки її ще видно в піхвах.
     bool waitingForGrip(Item right, Pose pose) const {
-        return pose == Pose::up && member(right) && item == right && !holding;
+        return pose == Pose::up && onBelt(right);
     }
 
-    Visibility step(Item right, Pose pose, Attachment native, GripMatch grip, std::int64_t now) {
-        fallback = false;
+    Visibility step(Item right, Pose pose, Attachment native, GripMatch grip, std::int64_t now,
+                    bool weaponDraw = false) {
+        fallback = usedMarker = false;
         if (!member(right)) {
             *this = {};
             return {false, Item::none};
         }
         if (right != item) {
             *this = {};
+            weaponDraw = false;
             item = right;
             // Завантаження збереження з уже оголеною катаною.
             holding = pose == Pose::up || pose == Pose::lowering;
@@ -51,25 +66,40 @@ public:
         }
         if (pose == Pose::down) {
             holding = false;
-            best = 100.f;
-            elapsed = 0;
+            resetApproach();
         } else if (pose == Pose::lowering) {
             // При скасуванні до захвату катана лишається на поясі.
             if (native == Attachment::belt) holding = false;
-            best = 100.f;
-            elapsed = 0;
+            resetApproach();
         } else if (!holding) {
             // partClone може опинитися під WEAPON ще до початку руху руки.
             // Після захвату не перемикаємося назад через перебудову partClone.
             if (previous == Pose::drawing || previous == Pose::up)
                 elapsed += std::clamp<std::int64_t>(now - lastSample, 0, 100);
             const float error = grip.score();
+            // Маркер приходить з кліпу третьої особи. Якщо саме цей кадр
+            // втратив трансформацію, дозволяємо ще один найближчий зразок.
+            const bool marker = weaponDraw || (retryMarker && now - lastSample <= 100);
+            retryMarker = weaponDraw && !std::isfinite(error);
             if (std::isfinite(error)) {
+                // Ранній weaponDraw з іншого кліпу не переносить модель до
+                // опущеної кисті. Для змішаної пози допускаємо похибку вузлів.
+                usedMarker = marker && grip.distanceSq <= 18.f*18.f && grip.cosine >= .5f;
                 // На низькій частоті кадрів точний збіг можна пропустити.
                 // Тоді передаємо модель, щойно кисть відходить від руків'я.
                 const bool leaving = grip.distanceSq <= 1.5f*1.5f && grip.cosine >= .996f && grip.along < -.65f;
-                holding = error < .5f || leaving || (best < 100.f && error > best + std::max(.5f, best*.1f));
-                best = std::min(best, error);
+                const bool passed = best < 100.f && error > best + std::max(.5f, best*.1f);
+                // Без події й при більшому зміщенні потрібні і попереднє
+                // наближення, і відхід уздовж осі піхов після мінімуму.
+                const bool shifted = approaching && best >= 100.f && grip.distanceSq <= 24.f*24.f &&
+                                     grip.cosine >= .3f &&
+                                     grip.along < bestAlong - .65f && error > best + 1.f;
+                holding = usedMarker || error < .5f || leaving || passed || shifted;
+                if (error < best) {
+                    approaching = std::isfinite(best) && error < 324.f && grip.cosine >= .82f;
+                    best = error;
+                    bestAlong = grip.along;
+                }
             }
             // Для сторонніх кліпів без контакту з E та пропущених оновлень.
             // Сам час не може показати катану в незавершеному стані drawing.

@@ -52,6 +52,82 @@ static void regression(Item i) {
     sync.step(i, drawing, hand, far, 6200);
     assert(sync.step(i, up, hand, far, 30000).inHand == Item::none);
     assert(sync.step(i, up, hand, contact, 30016).inHand == i && !sync.fallback);
+
+    // Ранній сигнал біля опущеної кисті, неправильна орієнтація, зміна
+    // предмета та скасування до захвату не переносять модель.
+    const GripMatch offset{144.f,.98f,-.4f};
+    sync.step(i,down,belt,{},0);
+    assert(sync.step(i,drawing,hand,far,16,true).inHand==Item::none);
+    assert(sync.step(i,drawing,hand,{4.f,-1.f},32,true).inHand==Item::none);
+    assert(sync.step(i,drawing,hand,offset,55).inHand==Item::none);
+    assert(sync.step(i,lowering,hand,offset,66,true).inHand==Item::none);
+    assert(sync.step(other(i),drawing,hand,offset,82,true).inHand==Item::none);
+    assert(sync.step(other(i),up,hand,offset,110,true).inHand==other(i) && sync.usedMarker);
+    assert(sync.step(other(i),up,belt,far,125,true).inHand==other(i) && !sync.usedMarker);
+    for (int gap : {16,101}) {
+        sync.step(i,down,belt,{},0);
+        assert(sync.step(i,drawing,hand,{},560,true).inHand==Item::none);
+        assert(sync.step(i,drawing,hand,offset,560+gap).inHand==(gap==16 ? i : Item::none));
+    }
+    sync.step(i,down,belt,{},0);
+    sync.step(i,drawing,hand,{},560,true);
+    sync.step(i,down,belt,{},575);
+    assert(sync.step(i,drawing,hand,offset,600).inHand==Item::none);
+    assert(sync.step(i,drawing,hand,{172.f,.98f,-3.f},620).inHand==Item::none);
+    assert(sync.step(i,drawing,hand,{130.f,.99f,0.f},636).inHand==Item::none);
+    assert(sync.step(i,drawing,hand,{900.f,-.9f,-7.f},652).inHand==Item::none);
+}
+
+// Зміщення між кісткою WEAPON та поясом у змішаній позі. До 0.10.2
+// найменша оцінка тут понад 100, тож контакт пропускався до запасного показу.
+static int shiftedReplay(const Trace& t) {
+    int runs=0;
+    for (int stride : {1,2,3,4}) for (int start=0; start<stride; ++start)
+    for (Pose pose : {drawing,up}) for (bool sent : {false,true}) {
+        DrawSync sync;
+        sync.step(t.item,down,belt,{},0);
+        int first=-1;
+        for (int f=start; f<static_cast<int>(t.samples.size()); f+=stride) {
+            auto sample=t.samples[f];
+            sample.distanceSq+=12.f*12.f;
+            assert(sample.score()>100.f);
+            bool marker=sent && f>=t.marker && f<t.marker+stride;
+            auto v=sync.step(t.item,pose,hand,sample,f*1000/60,marker);
+            assert(!sync.fallback);
+            if (marker) assert(sync.usedMarker && v.inHand==t.item);
+            if (v.inHand==t.item && first<0) first=f;
+            if (first>=0) assert(v.inHand==t.item);
+        }
+        assert(first>=t.marker && first<=t.marker+stride+(sent ? -1 : 1));
+        ++runs;
+    }
+    return runs;
+}
+
+// Стрибок від останнього кадру підходу до руху вже після маркера.
+// Фізичного збігу в жодному доступному кадрі немає.
+static int skippedReplay(const Trace& t) {
+    int runs=0;
+    for (int end : {1,3,6}) for (float offset : {0.f,12.f})
+    for (Pose pose : {drawing,up}) for (bool sent : {false,true}) {
+        DrawSync sync;
+        sync.step(t.item,down,belt,{},0);
+        int first=-1;
+        for (int f=0; f<static_cast<int>(t.samples.size()); ++f) {
+            if (f>t.marker-8 && f<t.marker+end) continue;
+            auto sample=t.samples[f];
+            sample.distanceSq+=offset*offset;
+            // Зайва рання подія та справжній маркер після паузи в оновленнях.
+            const bool marker=f==0 || (sent && f==t.marker+end);
+            auto v=sync.step(t.item,pose,hand,sample,f*1000/60,marker);
+            assert(!sync.fallback);
+            if (v.inHand==t.item && first<0) first=f;
+            if (first>=0) assert(v.inHand==t.item);
+        }
+        assert(first>=t.marker+end && first<=(sent ? t.marker+end : t.marker+9));
+        ++runs;
+    }
+    return runs;
 }
 
 // Відтворюємо траєкторії Blender, включно з передчасною зміною стану гри.
@@ -64,15 +140,18 @@ static void replay(const char* filename) {
     float gap, angle, y;
     while (in >> sex >> kind >> frame >> marker >> gap >> angle >> y) {
         auto& t = traces[sex+kind];
-        t.item = kind=="1H" ? Item::one : Item::two;
+        t.item = kind=="1H" || kind=="2hc" ? Item::one : Item::two;
         t.marker = marker;
         assert(frame == static_cast<int>(t.samples.size()));
         t.samples.push_back({gap*gap, std::cos(angle * std::numbers::pi_v<float>/180.f), y});
     }
     assert(in.eof() && traces.size()==4);
-    int runs=0;
+    int runs=0, shifted=0, skipped=0;
     for (const auto& [name,t] : traces) {
-        assert(t.samples.size() == (t.item==Item::one ? 87u : 101u));
+        shifted+=shiftedReplay(t);
+        skipped+=skippedReplay(t);
+        const bool oneHanded = name.ends_with("1H") || name.ends_with("1hm");
+        assert(t.samples.size() == (oneHanded ? 87u : 101u));
         for (int stride : {1,2,3,4}) for (int start=0; start<stride; ++start)
             for (bool early : {false,true}) for (auto place : {belt,hand,unknown}) {
                 DrawSync sync;
@@ -90,7 +169,9 @@ static void replay(const char* filename) {
             }
         std::cout << name << ": 60 Hz transfer at frame " << t.marker+1 << '\n';
     }
-    std::cout << runs << " Blender E draw replays OK (60/30/20/15 Hz)\n";
+    std::cout << runs << " E draw replays OK (60/30/20/15 Hz)\n";
+    std::cout << shifted << " offset replays OK with and without weaponDraw\n";
+    std::cout << skipped << " skipped-contact replays OK with and without weaponDraw\n";
 }
 
 int main(int argc, char** argv) {

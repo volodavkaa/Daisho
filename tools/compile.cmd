@@ -11,6 +11,8 @@ cl /nologo /std:c++20 /EHsc /utf-8 /W4 /Fo:build\Controller.obj /Fe:build\Contro
 build\ControllerTests.exe || exit /b 1
 cl /nologo /std:c++20 /EHsc /utf-8 /W4 /Fo:build\Recovery.obj /Fe:build\RecoveryTests.exe tests\Recovery.cpp || exit /b 1
 build\RecoveryTests.exe || exit /b 1
+cl /nologo /std:c++20 /EHsc /utf-8 /W4 /Fo:build\Session.obj /Fe:build\SessionTests.exe tests\Session.cpp || exit /b 1
+build\SessionTests.exe || exit /b 1
 cl /nologo /std:c++20 /EHsc /utf-8 /W4 /Fo:build\Scabbards.obj /Fe:build\ScabbardTests.exe tests\Scabbards.cpp || exit /b 1
 build\ScabbardTests.exe || exit /b 1
 cl /nologo /std:c++20 /EHsc /utf-8 /W4 /Fo:build\DrawSync.obj /Fe:build\DrawSyncTests.exe tests\DrawSync.cpp || exit /b 1

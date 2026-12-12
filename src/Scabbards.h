@@ -3,22 +3,44 @@
 #include <cmath>
 #include <cstdint>
 #include <vector>
+#include <string_view>
 
 namespace daisho {
-// Поза зміною спорядження повний обхід потрібен тільки для пізніх оновлень 3D.
+// Окремий негайний огляд на зміні стану, решта лише за таймером.
 struct ScanWindow {
-    std::int64_t fastUntil{}, nextIdle{};
-
+    std::int64_t fastUntil{}, next{};
+    std::vector<std::uintptr_t> children;
+    // Після EquipObject гра інколи приєднує Scb із запізненням.
+    // Звіряємо прямі дочірні об'єкти кріплень без обходу геометрії.
+    template<class Mounts>
+    bool mountsChanged(const Mounts& mounts) {
+        std::size_t index{};
+        bool changed = false;
+        for (const auto& node : mounts) {
+            auto* mount = node ? node->AsNode() : nullptr;
+            if (!mount) continue;
+            for (const auto& child : mount->GetChildren()) {
+                auto key = reinterpret_cast<std::uintptr_t>(child.get());
+                if (index == children.size()) {
+                    children.push_back(key);
+                    changed = true;
+                } else if (children[index] != key) {
+                    children[index] = key;
+                    changed = true;
+                }
+                ++index;
+            }
+        }
+        if (index == children.size()) return changed;
+        children.resize(index);
+        return true;
+    }
     void wake(std::int64_t now) { fastUntil = now + 400; }
     bool active(std::int64_t now) const { return now < fastUntil; }
-    bool due(std::int64_t now, bool changing) {
-        if (changing) wake(now);
-        if (active(now)) {
-            nextIdle = fastUntil;
-            return true;
-        }
-        if (now < nextIdle) return false;
-        nextIdle = now + 200;
+    bool due(std::int64_t now, bool moving, bool changed = false, bool attached = false) {
+        if (moving || changed) wake(now);
+        if (!changed && !attached && now < next) return false;
+        next = active(now) ? std::min(now + 33, fastUntil) : now + 500;
         return true;
     }
 };
@@ -48,6 +70,29 @@ public:
     void clear() { update(nullptr, false, false); }
 };
 
+// Під час клонування Scb рушій може створити інший rendererData.
+// Зберігаємо лише відбиток шляху текстури, без вказівника на матеріал.
+inline std::uint64_t textureKey(std::string_view path) {
+    if (path.empty()) return 0;
+    std::uint64_t value = 14695981039346656037ULL;
+    for (unsigned char c : path) {
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        if (c == '/') c = '\\';
+        value = (value ^ c) * 1099511628211ULL;
+    }
+    return value;
+}
+
+inline bool isScabbard(std::string_view name) {
+    return name == "Scb" || name == "SCB" || name == "scb" || name == "ScbLeft" ||
+           name.starts_with("Scb:") || name.starts_with("Scb ") || name == "Scabbard";
+}
+
+inline bool isMount(std::string_view name) {
+    return name.starts_with("WeaponSword") || name.starts_with("WeaponBack") ||
+           name.starts_with("WeaponGreatSword") || name.starts_with("WeaponTwoHand");
+}
+
 // Еталони читаємо з обох Scb під час складання пояса. Світова позиція
 // змінюється анімацією, тому звіряємо локальні межі самої геометрії.
 struct ShapeKey {
@@ -55,18 +100,24 @@ struct ShapeKey {
     std::uint16_t vertices{}, triangles{};
     float x{}, y{}, z{}, radius{};
 
-    bool matches(const ShapeKey& other) const {
+    std::uint64_t diffuse{};
+
+    bool matches(const ShapeKey& other, bool detached = false) const {
         if (!vertices || !triangles || vertices != other.vertices || triangles != other.triangles)
             return false;
+        const bool textured = diffuse && other.diffuse;
+        if (textured && diffuse != other.diffuse) return false;
         if (mesh && mesh == other.mesh) return true;
+        // На невідомому кріпленні самого збігу розмірів недостатньо.
+        if (!textured && (detached || (mesh && other.mesh))) return false;
         return radius > 0 && std::abs(radius - other.radius) < .001f &&
             std::abs(x - other.x) < .001f && std::abs(y - other.y) < .001f &&
             std::abs(z - other.z) < .001f;
     }
 };
 
-// Skyrim може перенести Scb за межі partClone. Не змінюємо весь вузол
-// кріплення та не заходимо у власну гілку Daisho_Belt.
+// Огляд назв у дереві виконується окремо від частих перевірок спорядження.
+// Кешуємо всі кріплення, включно з однойменними, та відокремлені Scb.
 template<class Object, class Ref>
 class Scabbards {
     struct Entry {
@@ -75,16 +126,46 @@ class Scabbards {
     };
     std::vector<Entry> hidden;
 
-    template<class Read>
-    void visit(Object* obj, Object* belt, const Read& read) {
-        if (!obj || obj == belt) return;
-        if (auto* node = obj->AsNode()) {
-            for (const auto& child : node->GetChildren())
-                visit(child.get(), belt, read);
+    std::vector<Ref> loose;
+    Object* belt{};
+    Object* grip{};
+
+    bool excluded(Object* obj) const {
+        return !obj || obj == belt || obj == grip || obj->name == "Daisho_Belt" || obj->name == "Daisho_Grip";
+    }
+
+    template<class Skip>
+    void find(Object* obj, const Skip& skip) {
+        if (excluded(obj) || skip(obj)) return;
+        if (isScabbard(obj->name)) {
+            loose.emplace_back(obj);
             return;
         }
+        if (auto* node = obj->AsNode()) {
+            if (isMount(obj->name)) {
+                mounts.emplace_back(obj);
+                return;
+            }
+            for (const auto& child : node->GetChildren()) find(child.get(), skip);
+        }
+    }
+
+    struct NoSkip {
+        bool operator()(Object*) const { return false; }
+    };
+
+    template<class Read, class Skip>
+    void visit(Object* obj, const Read& read, const Skip& skip, bool inside = true, bool detached = false) {
+        if (excluded(obj) || skip(obj)) return;
+        inside = inside || isScabbard(obj->name);
+        if (auto* node = obj->AsNode()) {
+            for (const auto& child : node->GetChildren())
+                visit(child.get(), read, skip, inside, detached);
+            return;
+        }
+        if (!inside && !obj->name.empty()) return;
         const auto key = read(obj);
-        if (std::none_of(keys.begin(), keys.end(), [&](const ShapeKey& ref){ return ref.matches(key); })) return;
+        if (std::none_of(keys.begin(), keys.end(), [&](const ShapeKey& ref){ return ref.matches(key, detached || !inside); })) return;
         auto it = std::find_if(hidden.begin(), hidden.end(),
             [obj](const Entry& e) { return e.object.get() == obj; });
         if (it != hidden.end()) {
@@ -97,12 +178,33 @@ class Scabbards {
 
 public:
     std::vector<ShapeKey> keys;
+    std::vector<Ref> mounts;
+
+    template<class Skip>
+    void discover(Object* root, Object* ownBelt, Object* ownGrip, const Skip& skip) {
+        belt = ownBelt;
+        grip = ownGrip;
+        mounts.clear();
+        loose.clear();
+        find(root, skip);
+    }
+
+    template<class Output>
+    void describe(const Output& output) const {
+        for (const auto& h : hidden) output(h.object.get());
+    }
     std::size_t count() const { return hidden.size(); }
 
-    template<class Read>
-    void scan(Object* root, Object* belt, const Read& read, bool changing = false) {
+    template<class Parts, class Mounts, class Read, class Skip = NoSkip>
+    void scan(const Parts& parts, const Mounts& anchors, const Read& read, bool changing = false, const Skip& skip = {}) {
         for (auto& entry : hidden) entry.seen = false;
-        visit(root, belt, read);
+        for (const auto& part : parts) visit(part.get(), read, skip);
+        for (const auto& mount : anchors) {
+            auto* node = mount ? mount->AsNode() : nullptr;
+            if (!node) continue;
+            for (const auto& child : node->GetChildren()) visit(child.get(), read, skip, false);
+        }
+        for (const auto& ref : loose) visit(ref.get(), read, skip, true, true);
         // Між двома кріпленнями форма може на мить зникнути з дерева.
         // Не відкривати її до закінчення зміни або зняття комплекту.
         if (changing) return;
@@ -121,6 +223,9 @@ public:
         for (auto& entry : hidden) entry.object->SetAppCulled(false);
         hidden.clear();
         keys = {};
+        mounts.clear();
+        loose.clear();
+        belt = grip = nullptr;
     }
 };
 }

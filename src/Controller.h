@@ -2,7 +2,9 @@
 #include <cstdint>
 
 namespace daisho {
+// one і two позначають місця на поясі (зовні та біля тіла).
 enum class Item { none, one, two, other };
+enum class Layout { mixed, bothOneHanded, bothTwoHanded };
 enum class Pose { down, drawing, up, lowering };
 enum class Action { none, equip, lower, draw, ready, stop };
 enum class Phase { off, idle, lowering, equipping, drawing, recovering, blocked };
@@ -17,6 +19,17 @@ struct Sample {
 
 constexpr bool member(Item i) { return i == Item::one || i == Item::two; }
 constexpr Item other(Item i) { return i == Item::one ? Item::two : Item::one; }
+constexpr bool twoHanded(Layout layout, Item slot) {
+    return member(slot) && (layout == Layout::bothTwoHanded ||
+                             (layout == Layout::mixed && slot == Item::two));
+}
+
+// Окремий сигнал OAR для кожного поєднання типу і місця.
+constexpr int animationSignal(Layout layout, Item slot) {
+    if (!member(slot)) return 0;
+    if (slot == Item::one) return twoHanded(layout, slot) ? 4 : 1;
+    return twoHanded(layout, slot) ? 2 : 3;
+}
 
 // Skyrim.esm, EDID Unarmed. Інші записи WEAP із тим самим типом анімації
 // можуть бути справжніми предметами з модів.
@@ -26,10 +39,10 @@ struct Hands {
     bool freeLeft;
 };
 constexpr Hands readHands(std::uint32_t right, std::uint32_t left,
-                          std::uint32_t one, std::uint32_t two) {
+                          std::uint32_t one, std::uint32_t two, Layout layout = Layout::mixed) {
     const Item item = !right || right == unarmed ? Item::none :
                       right == one ? Item::one : right == two ? Item::two : Item::other;
-    return {item, !left || left == unarmed || (left == two && item == Item::two)};
+    return {item, !left || left == unarmed || (left == right && twoHanded(layout, item))};
 }
 
 enum class Attachment { unknown, belt, hand };
@@ -47,6 +60,28 @@ struct Controller {
     bool motionStarted = false;
     std::int64_t deadline = 0;
     std::int64_t settleUntil = 0;
+    std::int64_t retryAt = 0;
+    unsigned retries = 0;
+
+    void beginCommand(std::int64_t now, std::int64_t timeout) {
+        motionStarted = false;
+        retries = 0;
+        retryAt = now + 350;
+        deadline = now + timeout;
+    }
+
+    bool retryDue(std::int64_t now) const {
+        return !motionStarted && retries < 2 && now >= retryAt && now < deadline;
+    }
+
+    // Лише та сама команда, поки рушій ще не змінив ані позу, ані слот.
+    // Не продовжуємо початковий термін очікування.
+    Action retry(const Sample& s, Action action) {
+        if (!retryDue(s.ms)) return Action::none;
+        ++retries;
+        retryAt = s.ms + 500;
+        return action;
+    }
 
     Action stop() {
         *this = {};
@@ -67,8 +102,7 @@ struct Controller {
     Action equip(const Sample& s) {
         previous = s.right;
         phase = Phase::equipping;
-        motionStarted = false;
-        deadline = s.ms + 3000;
+        beginCommand(s.ms, 3000);
         return Action::equip;
     }
 
@@ -104,7 +138,7 @@ struct Controller {
             if (!redraw) return equip(s);
             previous = s.right;
             phase = Phase::lowering;
-            deadline = s.ms + 6000;
+            beginCommand(s.ms, 6000);
             return Action::lower;
         }
         if (s.ms >= deadline) return resume(s.right);
@@ -113,18 +147,20 @@ struct Controller {
                 (motionStarted && s.pose == Pose::up)) return resume(s.right);
             if (s.pose == Pose::lowering) motionStarted = true;
             if (s.pose == Pose::down) return equip(s);
+            return retry(s, Action::lower);
         } else if (phase == Phase::equipping) {
             // Під час зміни Skyrim може на мить повідомити про порожню руку.
             if (s.right != selected) {
                 if (s.right != previous && s.right != Item::none) return resume(s.right);
                 if (s.pose != Pose::down) return resume(s.right);
-                return Action::none;
+                if (s.right == Item::none) motionStarted = true;
+                return retry(s, Action::equip);
             }
             if (!redraw || s.pose == Pose::up) return resume(s.right, Action::ready);
             if (s.pose == Pose::lowering) return resume(s.right);
             phase = Phase::drawing;
+            beginCommand(s.ms, 6000);
             motionStarted = s.pose == Pose::drawing;
-            deadline = s.ms + 6000;
             redraw = false;
             if (s.pose == Pose::down) return Action::draw;
         } else if (phase == Phase::drawing) {
@@ -132,6 +168,7 @@ struct Controller {
                 (motionStarted && s.pose == Pose::down)) return resume(s.right);
             if (s.pose == Pose::drawing) motionStarted = true;
             if (s.pose == Pose::up) return resume(s.right, Action::ready);
+            return retry(s, Action::draw);
         }
         return Action::none;
     }

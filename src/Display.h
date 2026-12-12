@@ -1,14 +1,22 @@
 #pragma once
-#include "Controller.h"
+#include "Session.h"
+#include "Diagnostics.h"
 #include "DrawSync.h"
 #include "Scabbards.h"
 #include <RE/Skyrim.h>
 #include <RE/B/BSModelDB.h>
+#include <format>
 
 namespace daisho {
 class Display {
     using Node = RE::NiPointer<RE::NiNode>;
-    Node belt, grip;
+    Node belt, grip, pelvisBone, weaponBone;
+    std::int64_t nextBones{}, nextDiscovery{};
+    std::string issue;
+    bool bad(const char* reason) {
+        issue = reason;
+        return false;
+    }
     Node stored[2], carried[2];
     NativeCopies<RE::NiAVObject, RE::NiPointer<RE::NiAVObject>> native;
     Scabbards<RE::NiAVObject, RE::NiPointer<RE::NiAVObject>> duplicates;
@@ -34,19 +42,68 @@ class Display {
         if (!tri) return {};
         const auto& counts = tri->GetTrishapeRuntimeData();
         const auto& bound = tri->GetModelData().modelBound;
-        return {tri->GetGeometryRuntimeData().rendererData, counts.vertexCount,
-            counts.triangleCount, bound.center.x, bound.center.y, bound.center.z, bound.radius};
+        const auto& data = tri->GetGeometryRuntimeData();
+        auto* effect = data.properties[RE::BSGeometry::States::kEffect].get();
+        auto* shader = netimmerse_cast<RE::BSShaderProperty*>(effect);
+        auto* material = shader ? shader->material : nullptr;
+        std::uint64_t diffuse = 0;
+        if (material && material->GetType() == RE::BSShaderMaterial::Type::kLighting) {
+            auto* lighting = static_cast<RE::BSLightingShaderMaterialBase*>(material);
+            if (lighting->textureSet) {
+                const char* path = lighting->textureSet->GetTexturePath(RE::BSTextureSet::Texture::kDiffuse);
+                if (path) diffuse = textureKey(path);
+            }
+            if (!diffuse && lighting->diffuseTexture) diffuse = textureKey(lighting->diffuseTexture->name);
+        }
+        return {data.rendererData, counts.vertexCount, counts.triangleCount, bound.center.x,
+                bound.center.y, bound.center.z, bound.radius, diffuse};
     }
 
-    void scanScabbards(RE::NiAVObject* root, std::int64_t now, bool changing) {
-        if (scans.due(now, changing)) {
-            const auto before = duplicates.count();
-            duplicates.scan(root, belt.get(), shapeKey, scans.active(now));
-            if (before != duplicates.count()) {
-                if (auto* log = RE::ConsoleLog::GetSingleton())
-                    log->Print("Daisho 0.8.1: extra scabbards hidden = %u",
-                        static_cast<unsigned>(duplicates.count()));
-            }
+    static bool attachedTo(const RE::NiAVObject* child, const RE::NiAVObject* root) {
+        for (auto* p = child; p; p = p->parent)
+            if (p == root) return true;
+        return false;
+    }
+
+    void scanScabbards(RE::NiAVObject* root, RE::BipedAnim& biped, RE::TESObjectWEAP* const pair[2],
+                       std::int64_t now, bool moving, bool changed) {
+        // Зміни стану та відкладене приєднання Scb іншими модами.
+        // Поза переходами шукаємо нові гілки двічі на секунду.
+        const bool refresh = changed || now >= nextDiscovery;
+        const bool attached = !refresh && scans.mountsChanged(duplicates.mounts);
+        if (!scans.due(now, moving, changed, attached || refresh)) {
+            duplicates.maintain();
+            return;
+        }
+        std::vector<RE::NiPointer<RE::NiAVObject>> parts;
+        std::vector<RE::NiAVObject*> foreign;
+        for (const auto& slot : biped.objects) {
+            if (!slot.item || !slot.partClone) continue;
+            if (slot.item == pair[0] || slot.item == pair[1]) parts.push_back(slot.partClone);
+            else foreign.push_back(slot.partClone.get());
+        }
+        auto skip = [&](auto* obj) {
+            return std::find(foreign.begin(), foreign.end(), obj) != foreign.end();
+        };
+        if (refresh) {
+            duplicates.discover(root, belt.get(), grip.get(), skip);
+            scans.mountsChanged(duplicates.mounts);
+            nextDiscovery = now + (changed ? 80 : 500);
+        }
+        const auto before = duplicates.count();
+        duplicates.scan(parts, duplicates.mounts, shapeKey, scans.active(now), skip);
+        if (before != duplicates.count() || (changed && diagnostics.debug)) {
+            diagnostics.write("INFO", "Hidden scabbards " + std::to_string(duplicates.count()) +
+                              ", mounts " + std::to_string(duplicates.mounts.size()));
+            duplicates.describe([](RE::NiAVObject* obj) {
+                std::string path = obj->name.c_str();
+                for (int i = 0; i < 5 && obj->parent; ++i) {
+                    obj = obj->parent;
+                    path += " < ";
+                    path += obj->name.c_str();
+                }
+                diagnostics.write("INFO", path);
+            });
         }
         duplicates.maintain();
     }
@@ -88,10 +145,10 @@ class Display {
         }
         auto* tri = obj->AsTriShape();
         if (!tri || (fitted && !scb)) return true;
-        if (tri->GetGeometryRuntimeData().skinInstance) return false;
+        if (tri->GetGeometryRuntimeData().skinInstance) return bad("skinned geometry is unsupported");
         if (scb) {
             auto key = shapeKey(obj);
-            if (!key.vertices || !key.triangles) return false;
+            if (!key.vertices || !key.triangles) return bad("empty Scb geometry");
             duplicates.keys.push_back(key);
             return fitted || attach(obj, group, local);
         }
@@ -105,11 +162,12 @@ class Display {
     bool addModel(int i, const char* path, RE::NiNode* flow) {
         Node model;
         if (!path || !*path || RE::BSModelDB::Demand(path, model, {}) != RE::BSResource::ErrorCode::kNone || !model)
-            return false;
+            return bad("cannot load weapon NIF");
         Node group{RE::NiNode::Create(2)};
         stored[i].reset(RE::NiNode::Create(3));
         carried[i].reset(RE::NiNode::Create(3));
         if (!group || !stored[i] || !carried[i]) return false;
+        // Зберігаємо назви вузлів E для сумісності. Вони позначають місце.
         group->name = i ? "Daisho_2H" : "Daisho_1H";
         group->AttachChild(stored[i].get());
         carried[i]->SetAppCulled(true);
@@ -118,18 +176,21 @@ class Display {
         const auto before = duplicates.keys.size();
         for (auto& child : model->GetChildren())
             if (!collect(child.get(), model->local, false, i, group.get(), flow != nullptr, blades)) return false;
-        if (duplicates.keys.size() == before) return false;
+        if (duplicates.keys.size() == before) return bad("missing Scb");
         if (!flow) {
-            if (!blades) return false;
+            if (!blades) return bad("missing visible blade");
             group->local = placement(i);
         } else {
             auto* anchor = flow->GetObjectByName(i ? "2H - Lower" : "1H - Upper");
-            if (!anchor || !anchor->AsNode()) return false;
+            if (!anchor || !anchor->AsNode()) return bad("missing fitted anchor");
             group->local = anchor->local;
             const std::string prefix = i ? "2H " : "1H ";
             for (const char* part : {"Blade", "Handle", "Guard", "Scabbard"}) {
                 auto* shape = anchor->GetObjectByName((prefix + part).c_str());
-                if (!shape || !shape->AsTriShape()) return false;
+                if (!shape || !shape->AsTriShape()) {
+                    issue = "missing fitted shape " + prefix + part;
+                    return false;
+                }
                 if (std::strcmp(part, "Scabbard") == 0) {
                     if (!attach(shape, group.get(), shape->local)) return false;
                 } else if (!attach(shape, stored[i].get(), shape->local) ||
@@ -141,6 +202,7 @@ class Display {
     }
 
 public:
+    const std::string& reason() const { return issue; }
     bool waitingForGrip(Item right, Pose pose) const {
         return draw.waitingForGrip(right, pose);
     }
@@ -154,6 +216,9 @@ public:
         if (grip && grip->parent) grip->parent->DetachChild(grip.get());
         belt.reset();
         grip.reset();
+        pelvisBone.reset();
+        weaponBone.reset();
+        nextBones = nextDiscovery = 0;
         for (auto& node : stored) node.reset();
         for (auto& node : carried) node.reset();
         lastItem = Item::none;
@@ -164,40 +229,65 @@ public:
     void afterEquip(RE::PlayerCharacter& player, RE::TESObjectWEAP* const pair[2], std::int64_t now) {
         if (!belt || !belt->parent) return;
         auto* root = player.Get3D(false);
-        if (!root || root->GetObjectByName("NPC Pelvis [Pelv]") != belt->parent) return;
+        if (!root || !attachedTo(belt.get(), root)) return;
         const auto& biped = player.GetBiped(false);
         if (biped) {
             for (auto& slot : biped->objects)
                 if (slot.item == pair[0] || slot.item == pair[1]) native.hide(slot.partClone.get());
+            scanScabbards(root, *biped, pair, now, true, true);
         }
-        scanScabbards(root, now, true);
     }
 
-    bool show(RE::PlayerCharacter& player, RE::TESObjectWEAP* const pair[2], Item right, Pose pose,
-              std::int64_t now, bool switching, const std::string& fit) {
+    Shown show(RE::PlayerCharacter& player, RE::TESObjectWEAP* const pair[2], Item right, Pose pose,
+              std::int64_t now, bool switching, const std::string& fit, bool marker) {
         auto* root = player.Get3D(false);
         const auto& biped = player.GetBiped(false);
         if (!root || !biped) {
-            clear();
-            return true;
+            issue = "player 3D or biped unavailable";
+            return Shown::unavailable;
         }
-        auto* bone = root->GetObjectByName("NPC Pelvis [Pelv]");
-        auto* pelvis = bone ? bone->AsNode() : nullptr;
-        auto* joint = root->GetObjectByName("WEAPON");
-        if (!joint) joint = root->GetObjectByName("Weapon");
-        auto* weapon = joint ? joint->AsNode() : nullptr;
-        if (!pelvis || !weapon) return false;
-        if (!belt || belt->parent != pelvis || !grip || grip->parent != weapon) {
+        auto getNode = [root](const char* name) {
+            auto* obj = root->GetObjectByName(name);
+            return obj ? obj->AsNode() : nullptr;
+        };
+        auto* pelvis = pelvisBone.get();
+        auto* weapon = weaponBone.get();
+        const bool refresh = now >= nextBones || !attachedTo(pelvis, root) || !attachedTo(weapon, root);
+        if (refresh) {
+            pelvis = getNode("NPC Pelvis [Pelv]");
+            weapon = getNode("WEAPON");
+            if (!weapon) weapon = getNode("Weapon");
+            if (!pelvis || !weapon) {
+                issue = !pelvis ? "missing NPC Pelvis [Pelv]" : "missing WEAPON";
+                return Shown::unavailable;
+            }
+        }
+        const bool rebuild = !belt || belt->parent != pelvis || !grip || grip->parent != weapon;
+        if (rebuild) {
             clear();
+            issue.clear();
             Node model;
-            if (!fit.empty() && (RE::BSModelDB::Demand(fit.c_str(), model, {}) != RE::BSResource::ErrorCode::kNone || !model))
-                return false;
+            if (!fit.empty() && (RE::BSModelDB::Demand(fit.c_str(), model, {}) != RE::BSResource::ErrorCode::kNone || !model)) {
+                issue = "cannot load fitted NIF " + fit;
+                return Shown::badModel;
+            }
             belt.reset(RE::NiNode::Create(2));
             grip.reset(RE::NiNode::Create(2));
-            if (!belt || !grip || !addModel(0, pair[0]->GetModel(), model.get()) || !addModel(1, pair[1]->GetModel(), model.get())) {
-                clear();
-                return false;
+            if (!belt || !grip) {
+                issue = "cannot create attachment nodes";
+                return Shown::unavailable;
             }
+            for (int i = 0; i < 2; ++i) {
+                const auto* path = pair[i]->GetModel();
+                if (!addModel(i, path, model.get())) {
+                    issue = std::string(i ? "inner " : "outer ") + (path ? path : "(empty)") +
+                        " - " + (issue.empty() ? "cannot clone geometry" : issue);
+                    if (!fit.empty()) issue += " (fit " + fit + ")";
+                    return Shown::badModel;
+                }
+            }
+            pelvisBone.reset(pelvis);
+            weaponBone.reset(weapon);
             belt->name = "Daisho_Belt";
             grip->name = "Daisho_Grip";
             pelvis->AttachChild(belt.get());
@@ -207,6 +297,7 @@ public:
             belt->Update(update);
             grip->Update(update);
         }
+        if (refresh || rebuild) nextBones = now + 1000;
         // Зберігаємо розмір із пояса незалежно від масштабу кисті XPMSSE.
         if (weapon->world.scale > .001f && pelvis->world.scale > .001f) {
             const auto scale = pelvis->world.scale / weapon->world.scale;
@@ -239,13 +330,20 @@ public:
         }
         const auto sample = pose == Pose::drawing || pose == Pose::up ?
             matchGrip(right, *weapon) : GripMatch{};
-        const auto v = draw.step(right, pose, attached, sample, now);
-        if (draw.fallback) {
-            if (auto* log = RE::ConsoleLog::GetSingleton())
-                log->Print("Daisho 0.8.1: draw fallback %s", right == Item::two ? "2H" : "1H");
+        const bool waiting = draw.onBelt(right);
+        const auto v = draw.step(right, pose, attached, sample, now, marker && !rebuild && right == lastItem);
+        const bool transferred = waiting && v.inHand == right;
+        const bool late = transferred && draw.elapsedMs() >= 900;
+        if (late || (diagnostics.debug && member(right) && (marker || transferred))) {
+            diagnostics.write(late ? "INFO" : "DEBUG",
+                std::format("Draw {} {:08X} {} ms gap={:.2f} cos={:.3f} best={:.2f}",
+                    draw.fallback ? "fallback" : draw.usedMarker ? "weaponDraw" :
+                    transferred ? "geometry" : "unused marker",
+                    pair[right == Item::two]->GetFormID(), draw.elapsedMs(), std::sqrt(sample.distanceSq),
+                    sample.cosine, draw.closestScore()));
         }
-        scanScabbards(root, now, switching || right != lastItem || pose != lastPose ||
-            pose == Pose::drawing || pose == Pose::lowering);
+        scanScabbards(root, *biped, pair, now, switching || pose == Pose::drawing || pose == Pose::lowering,
+                      rebuild || right != lastItem || pose != lastPose);
         native.update(actual, v.hideNative, scans.active(now));
         lastItem = right;
         lastPose = pose;
@@ -254,7 +352,7 @@ public:
             stored[i]->SetAppCulled(inHand);
             carried[i]->SetAppCulled(!inHand);
         }
-        return true;
+        return Shown::ok;
     }
 };
 }
