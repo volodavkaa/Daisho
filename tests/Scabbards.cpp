@@ -32,11 +32,13 @@ static void omenRim() {
     cloned.mesh = &rebuilt;
     cloned.diffuse = textureKey(R"(Textures\Weapons\Bamboo_Kitsune_Parts\Scabbard_Long_D.dds)");
     assert(longScb.matches(cloned,true));
-    Part root{}, belt{}, grip{}, hand{longScb}, pair1{longScb}, pair2{cloned};
+    Part root{}, belt{}, back{}, grip{}, hand{longScb}, pair1{longScb}, pair2{cloned}, backPart{longScb};
     Part foreign{}, armor{longScb}, mount{}, holder{}, third{cloned}, old{cloned,true};
     Part different{cloned}, sameSize{cloned}, otherMesh{cloned};
     root.name = "NPC Root [Root]";
     belt.name = "Daisho_Belt";
+    back.name = "Daisho_Back";
+    back.children = {{&backPart}};
     grip.name = "Daisho_Grip";
     mount.name = "WeaponBackSWP";
     holder.name = "bamboo_kitsune_2h";
@@ -49,7 +51,7 @@ static void omenRim() {
     foreign.children = {{&armor}};
     holder.children = {{&third},{&old},{&different},{&sameSize},{&otherMesh}};
     mount.children = {{&holder}};
-    root.children = {{&mount},{&belt},{&grip},{&foreign}};
+    root.children = {{&mount},{&belt},{&back},{&grip},{&foreign}};
     Scabbards<Part,Ref> filter;
     filter.keys = {longScb};
     std::vector<Ref> empty;
@@ -59,7 +61,7 @@ static void omenRim() {
         filter.discover(&root, &belt, &grip, skip);
         filter.scan(empty, filter.mounts, read, false, skip);
         filter.maintain();
-        assert(!pair1.hidden && !pair2.hidden && !hand.hidden);
+        assert(!pair1.hidden && !pair2.hidden && !backPart.hidden && !hand.hidden);
         assert(!armor.hidden && !different.hidden && !sameSize.hidden && !otherMesh.hidden);
         assert(!mount.hidden && !holder.hidden && old.hidden);
     };

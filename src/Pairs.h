@@ -23,8 +23,13 @@ struct Settings {
     unsigned keyboard{34}; // DirectInput G
     unsigned gamepad{};
     bool debug{};
-    bool matches(bool pad, unsigned code) const {
-        return code && code == (pad ? gamepad : keyboard);
+    unsigned effectiveKeyboard(float saved) const {
+        if (!(saved >= 1.f && saved <= 255.f)) return keyboard;
+        const auto scan = static_cast<unsigned>(saved);
+        return static_cast<float>(scan) == saved ? scan : keyboard;
+    }
+    bool matches(bool pad, unsigned code, float saved = -1.f) const {
+        return code && code == (pad ? gamepad : effectiveKeyboard(saved));
     }
 };
 struct Patches {

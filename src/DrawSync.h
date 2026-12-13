@@ -6,11 +6,16 @@
 
 namespace daisho {
 // Похибка між прив'язкою в руці та посадкою відповідної катани.
-// Порівнюємо початок і орієнтацію систем координат у масштабі таза.
+// Порівнюємо початок і орієнтацію систем координат у масштабі кріплення.
 struct GripMatch {
     float distanceSq = std::numeric_limits<float>::infinity();
     float cosine = -1.f;
     float along = 0.f;  // Y у просторі піхов. Від'ємне значення з боку руків'я.
+    float across = 0.f; // Для R2 змінює знак при проходженні кисті через точку захвату.
+
+    static float crossing(CarryStyle style, Item item, float z) {
+        return style == CarryStyle::back ? (item == Item::one ? z : -z) : 0.f;
+    }
 
     float score() const {
         if (!std::isfinite(distanceSq) || !std::isfinite(cosine) || distanceSq < 0)
@@ -25,6 +30,7 @@ class DrawSync {
     bool holding = false;
     float best = std::numeric_limits<float>::infinity();
     float bestAlong{};
+    float bestAcross{};
     bool approaching{};
     bool retryMarker{};
     std::int64_t lastSample = 0;
@@ -32,6 +38,7 @@ class DrawSync {
 
     void resetApproach() {
         best = std::numeric_limits<float>::infinity();
+        bestAcross = 0.f;
         approaching = retryMarker = false;
         elapsed = 0;
     }
@@ -89,16 +96,21 @@ public:
                 // Тоді передаємо модель, щойно кисть відходить від руків'я.
                 const bool leaving = grip.distanceSq <= 1.5f*1.5f && grip.cosine >= .996f && grip.along < -.65f;
                 const bool passed = best < 100.f && error > best + std::max(.5f, best*.1f);
+                // У R2 з обох боків захвату Y від'ємний. За пропуску кадру
+                // шукаємо перехід через площину руків'я лише поблизу правильної пози.
+                const bool crossed = best < 250.f && bestAcross < -.1f && grip.across > .1f &&
+                                     grip.distanceSq <= 14.f*14.f && grip.cosine >= .995f && grip.along < -.25f;
                 // Без події й при більшому зміщенні потрібні і попереднє
                 // наближення, і відхід уздовж осі піхов після мінімуму.
                 const bool shifted = approaching && best >= 100.f && grip.distanceSq <= 24.f*24.f &&
                                      grip.cosine >= .3f &&
                                      grip.along < bestAlong - .65f && error > best + 1.f;
-                holding = usedMarker || error < .5f || leaving || passed || shifted;
+                holding = usedMarker || error < .5f || leaving || passed || crossed || shifted;
                 if (error < best) {
                     approaching = std::isfinite(best) && error < 324.f && grip.cosine >= .82f;
                     best = error;
                     bestAlong = grip.along;
+                    bestAcross = grip.across;
                 }
             }
             // Для сторонніх кліпів без контакту з E та пропущених оновлень.

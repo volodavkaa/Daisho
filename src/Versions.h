@@ -8,7 +8,7 @@
 #endif
 
 namespace daisho {
-inline constexpr REL::Version release{1, 2, 0, 0};
+inline constexpr REL::Version release{1, 3, 1, 0};
 inline constexpr std::initializer_list<REL::Version> runtimes{
     SKSE::RUNTIME_SSE_1_5_97,
     SKSE::RUNTIME_SSE_1_6_640, SKSE::RUNTIME_SSE_1_6_659,

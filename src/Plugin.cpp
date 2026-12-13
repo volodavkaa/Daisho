@@ -2,6 +2,7 @@
 #include <RE/B/BSAnimationGraphEvent.h>
 #include <RE/B/BSAnimationGraphManager.h>
 #include <RE/B/BShkbAnimationGraph.h>
+#include <RE/J/JournalMenu.h>
 #include <SKSE/SKSE.h>
 #include <atomic>
 #include <chrono>
@@ -40,11 +41,15 @@ class Runtime final : public RE::BSTEventSink<RE::InputEvent*>,
     Preferences preferences;
     Settings settings;
     RE::TESGlobal* signal{};
+    RE::TESGlobal* carrySetting{};
+    RE::TESGlobal* switchKey{};
+    RE::TESGlobal* defaultKey{};
+    CarryStyle style = CarryStyle::hip;
     Display display;
     std::atomic_bool dirty{true};
     std::atomic_bool gearMenu{false};
     std::atomic<RE::FormID> menuEquip{};
-    std::atomic_bool refreshQueued{false};
+    PendingRefresh refresh;
     using GraphSource = RE::BSTEventSource<RE::BSAnimationGraphEvent>;
     std::atomic<GraphSource*> drawEvent{};
     GraphSource* graphSource{};
@@ -66,7 +71,8 @@ class Runtime final : public RE::BSTEventSink<RE::InputEvent*>,
             return runtime.display.waitingForGrip(right, pose);
         }
         Shown show(const Pair& pair, Item right, Pose pose, std::int64_t now, bool changing) {
-            auto result = runtime.display.show(player, pair.weapons, right, pose, now, changing, pair.model, marker);
+            auto result = runtime.display.show(player, pair.weapons, right, pose, now, changing, pair.model,
+                                               marker, runtime.style);
             if (result == Shown::ok && runtime.warnings.erase(pair.file))
                 diagnostics.write("INFO", pair.file + " recovered");
             return result;
@@ -80,15 +86,8 @@ class Runtime final : public RE::BSTEventSink<RE::InputEvent*>,
         }
     };
 
-    void queueRefresh() {
-        auto* tasks = SKSE::GetTaskInterface();
-        if (!tasks || refreshQueued.exchange(true)) return;
-        tasks->AddTask([this] {
-            refreshQueued = false;
-            if (!running || !session.active || gearMenu) return;
-            if (auto* player = RE::PlayerCharacter::GetSingleton())
-                display.afterEquip(*player, session.active->weapons, clock.now());
-        });
+    float savedKey() const {
+        return switchKey ? switchKey->value : -1.f;
     }
 
     static RE::FormID id(const RE::TESForm* form) {
@@ -147,11 +146,12 @@ class Runtime final : public RE::BSTEventSink<RE::InputEvent*>,
             return;
         }
         if (ui->GameIsPaused() || ui->IsMenuOpen(RE::MainMenu::MENU_NAME) ||
-            ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME)) {
+            ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME) || ui->IsMenuOpen(RE::JournalMenu::MENU_NAME)) {
             clock.pause();
             return;
         }
         const auto now = clock.advance(clockMs());
+        const bool refreshDue = refresh.take();
         const bool closed = gearMenu.exchange(false);
         auto* right = p->GetEquippedObject(false);
         const auto current = id(right);
@@ -162,6 +162,14 @@ class Runtime final : public RE::BSTEventSink<RE::InputEvent*>,
             return;
         }
         const auto pose = readPose(p->AsActorState()->GetWeaponState());
+        const auto requested = requestedStyle(carrySetting ? carrySetting->value : 0.f);
+        const auto chosen = nextStyle(style, requested, session.control.phase, pose,
+                                      display.waitingForGrip(session.control.selected, pose));
+        if (chosen != style) {
+            style = chosen;
+            diagnostics.write("INFO", style == CarryStyle::back ? "Carry Back" : "Carry Hip");
+            dirty = true;
+        }
         const auto left = id(p->GetEquippedObject(true));
         const bool blocked = !map->IsFightingControlsEnabled() || map->GetRuntimeData().textEntryCount > 0 ||
                              !p->Get3D(false) || !p->GetBiped(false);
@@ -194,7 +202,9 @@ class Runtime final : public RE::BSTEventSink<RE::InputEvent*>,
         }
         const auto& pair = session.active->weapons;
         const auto hands = readHands(current, left, id(pair[0]), id(pair[1]));
-        signal->value = static_cast<float>(animationSignal(hands.right));
+        signal->value = static_cast<float>(animationSignal(hands.right, style));
+        if (refreshDue && !blocked && !gearMenu && member(hands.right))
+            display.afterEquip(*p, pair, now);
         switch (action) {
         case Action::lower:
         case Action::equip: {
@@ -213,7 +223,7 @@ class Runtime final : public RE::BSTEventSink<RE::InputEvent*>,
             }
             manager->EquipObject(p, target, *extra, 1, nullptr, false, false, false, true);
             display.afterEquip(*p, pair, now);
-            queueRefresh();
+            refresh.request();
             break;
         }
         case Action::draw: p->DrawWeaponMagicHands(true); break;
@@ -237,7 +247,7 @@ class Runtime final : public RE::BSTEventSink<RE::InputEvent*>,
             dirty = true;
             if (session.catalog.contains(e->baseObject)) {
                 if (e->equipped && gearMenu) menuEquip = e->baseObject;
-                queueRefresh();
+                refresh.request();
             }
         }
         return nextEvent;
@@ -254,7 +264,7 @@ class Runtime final : public RE::BSTEventSink<RE::InputEvent*>,
             if (!b || !b->IsDown()) continue;
             const auto device = b->GetDevice();
             if ((device == RE::INPUT_DEVICE::kKeyboard || device == RE::INPUT_DEVICE::kGamepad) &&
-                settings.matches(device == RE::INPUT_DEVICE::kGamepad, b->GetIDCode()))
+                settings.matches(device == RE::INPUT_DEVICE::kGamepad, b->GetIDCode(), savedKey()))
                 pressed = true;
         }
         tick(pressed);
@@ -264,6 +274,7 @@ class Runtime final : public RE::BSTEventSink<RE::InputEvent*>,
 public:
     void load(bool active) {
         session.load(display);
+        style = CarryStyle::hip;
         drawEvent = nullptr;
         graphSource = nullptr;
         checkGraphAt = 0;
@@ -273,6 +284,8 @@ public:
         clock = {};
         gearMenu = false;
         menuEquip = 0;
+        refresh.take();
+        if (active && defaultKey) defaultKey->value = static_cast<float>(settings.keyboard);
         dirty = true;
         running = active && signal && session.catalog.size();
         diagnostics.trace(active ? "Game loaded" : "Loading game");
@@ -280,16 +293,22 @@ public:
     void init() {
         if (auto folder = SKSE::log::log_directory(); !folder || !diagnostics.open(*folder / "Daisho.log"))
             report("cannot open Daisho.log, console diagnostics only");
-        diagnostics.write("INFO", "Daisho 1.2 Skyrim " + REL::Module::get().version().string());
+        diagnostics.write("INFO", "Daisho 1.3.1 Skyrim " + REL::Module::get().version().string());
         auto* data = RE::TESDataHandler::GetSingleton();
         auto* input = RE::BSInputDeviceManager::GetSingleton();
         auto* source = RE::ScriptEventSourceHolder::GetSingleton();
         if (!data || !source || !input) return report("missing game event source or data handler");
         signal = data->LookupForm<RE::TESGlobal>(0x800, "Daisho.esp");
         if (!signal) return report("missing Daisho.esp or DaishoActiveHand 0x800");
+        carrySetting = data->LookupForm<RE::TESGlobal>(0x801, "Daisho.esp");
+        if (!carrySetting) report("missing DaishoCarryStyle 0x801, using Hip. Update Daisho.esp");
+        switchKey = data->LookupForm<RE::TESGlobal>(0x803, "Daisho.esp");
+        defaultKey = data->LookupForm<RE::TESGlobal>(0x804, "Daisho.esp");
+        if (!switchKey || !defaultKey) report("missing hotkey globals. Update Daisho.esp and Daisho_MCM.pex");
         signal->value = 0.f;
         const auto patches = loadPatches("Data/SKSE/Plugins/Daisho/Pairs", "Data/SKSE/Plugins/Daisho/settings.json");
         settings = patches.settings;
+        if (defaultKey) defaultKey->value = static_cast<float>(settings.keyboard);
         diagnostics.debug = settings.debug;
         diagnostics.write("INFO", std::format("Keyboard {} gamepad {} debug {}", settings.keyboard,
                                                settings.gamepad, settings.debug));
@@ -301,7 +320,7 @@ public:
                 diagnostics.write("INFO", std::format("{} priority {} outer={:08X} inner={:08X}", patch.file,
                     patch.priority, id(one), id(two)));
         }
-        report(std::format("1.2 loaded {} pair(s)", session.catalog.size()), false);
+        report(std::format("1.3.1 loaded {} pair(s)", session.catalog.size()), false);
         if (!session.catalog.size()) return report("install a JSON patch in SKSE/Plugins/Daisho/Pairs");
         source->AddEventSink<RE::TESEquipEvent>(this);
         source->AddEventSink<RE::TESContainerChangedEvent>(this);

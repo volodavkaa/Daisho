@@ -93,9 +93,19 @@ int main() {
     auto input = loadPatches(dir,dir/"input.txt");
     assert(input.errors.size()==8 && input.settings.debug && input.settings.matches(true,4));
     assert(!input.settings.matches(false,34) && !input.settings.matches(false,4));
+    assert(input.settings.matches(false,35,35.f) && input.settings.matches(true,4,35.f));
+    assert(!input.settings.matches(false,35,-1.f));
     write("input.txt", R"({"keyboard":35,"gamepad":"Y"})");
     input = loadPatches(dir,dir/"input.txt");
     assert(input.settings.matches(false,35) && input.settings.matches(true,32768));
+    assert(input.settings.matches(false,34,34.f) && !input.settings.matches(false,35,34.f));
+    assert(input.settings.matches(true,32768,34.f) && !input.settings.matches(true,34,34.f));
+    for (float invalid : {-1.f,0.f,34.5f,256.f,32768.f}) {
+        assert(input.settings.matches(false,35,invalid));
+        assert(!input.settings.matches(false,34,invalid));
+    }
+    for (unsigned key = 2; key <= 255; ++key)
+        assert(input.settings.matches(false,key,static_cast<float>(key)));
     for (auto bad : {R"({"keyboard":256})", R"({"keyboard":1.5})", R"({"gamepad":"bad"})",
                      R"({"keyboard":-1})", R"({"debug":1})", R"({"typo":0})"}) {
         write("input.txt",bad);

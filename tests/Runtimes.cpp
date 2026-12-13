@@ -14,6 +14,7 @@ int wmain(int argc, wchar_t** argv) {
         if (!daisho::supports(version) || Module::IsSE() != se || Module::IsAE() == se) return 3;
         if (RE::Offset::ActorEquipManager::EquipObject.id() != (se ? 37938u : 38894u)) return 4;
         if (RE::Offset::ActorEquipManager::Singleton.id() != (se ? 514494u : 400636u)) return 5;
+        if (RE::Offset::PlayerCamera::Singleton.id() != (se ? 514642u : 400802u)) return 11;
         std::uint32_t slots[]{1, 2, 3};
         if (REL::RuntimeMember<std::uint32_t>(slots, 0, 4, 8) != (se ? 1u : 2u)) return 6;
         const auto name = Module::AddressLibraryFileName(version);

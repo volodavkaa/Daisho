@@ -1,10 +1,13 @@
 #include "../src/DrawSync.h"
+#include "../src/HandView.h"
 #include <cassert>
 #include <fstream>
 #include <iostream>
 #include <map>
 #include <numbers>
+#include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace daisho;
@@ -16,6 +19,90 @@ struct Trace {
     int marker{};
     std::vector<GripMatch> samples;
 };
+
+struct TestNode {
+    TestNode* parent{};
+    TestNode* arm{};
+    struct { float scale = 1.f; } local;
+    bool hidden{};
+    unsigned searches{};
+    bool GetAppCulled() const { return hidden; }
+    void SetAppCulled(bool value) { hidden = value; }
+    TestNode* GetObjectByName(std::string_view name) {
+        assert(name == "NPC R UpperArm [RUar]");
+        ++searches;
+        return arm;
+    }
+};
+
+struct ArmRef {
+    TestNode* ptr{};
+    void reset(TestNode* next = nullptr) { ptr = next; }
+    TestNode* get() const { return ptr; }
+};
+
+static void checkModels(Visibility v, bool separateHand) {
+    TestNode a, b, c, d;
+    TestNode* stored[]{ &a, &b };
+    TestNode* carried[]{ &c, &d };
+    // Незалежно від попередньої камери повертається лише активний меч.
+    for (bool fp : {separateHand, !separateHand, separateHand}) {
+        showPair(v, fp, stored, carried);
+        assert(a.hidden == (v.inHand == Item::one));
+        assert(b.hidden == (v.inHand == Item::two));
+        assert(c.hidden == (fp || v.inHand != Item::one));
+        assert(d.hidden == (fp || v.inHand != Item::two));
+    }
+}
+
+static void cameraRegression() {
+    TestNode world, first, parent{&first}, upper{&parent}, replacement{&first};
+    ArmRef cached;
+    TestNode* noFirst = nullptr;
+    first.arm = &upper;
+    auto useFirst = [&] { return hasFirstPersonHand(&first, &world, cached); };
+    assert(!hasFirstPersonHand(noFirst, &world, cached));
+    assert(!hasFirstPersonHand(&world, &world, cached));
+    assert(useFirst() && cached.get() == &upper);
+    upper.local.scale = .001f;
+    assert(!useFirst()); // Improved Camera показує руки третьої особи
+    upper.local.scale = 1.f;
+    parent.hidden = true;
+    assert(!useFirst());
+    parent.hidden = false;
+    upper.hidden = true;
+    assert(!useFirst());
+    upper.hidden = false;
+    assert(useFirst() && first.searches == 1);
+    upper.parent = nullptr;
+    first.arm = &replacement;
+    assert(useFirst() && cached.get() == &replacement && first.searches == 2);
+    TestNode rebuilt;
+    assert(!hasFirstPersonHand(&rebuilt, &world, cached) && !cached.get());
+    assert(useFirst());
+    assert(!hasFirstPersonHand(noFirst, &world, cached) && !cached.get());
+    assert(world.searches == 0);
+
+    for (Item i : {Item::one, Item::two}) {
+        DrawSync sync;
+        auto step = [&](Item item, Pose pose, Attachment where, int ms) {
+            const auto v = sync.step(item, pose, where, {0.f, 1.f}, ms);
+            checkModels(v, useFirst());
+            assert(v.hideNative == member(item));
+            return v.inHand;
+        };
+        assert(step(i, down, belt, 0) == Item::none);
+        assert(step(i, drawing, hand, 100) == i);
+        assert(step(i, up, hand, 400) == i);
+        assert(step(i, lowering, hand, 500) == i);
+        assert(step(i, lowering, belt, 700) == Item::none);
+        assert(step(Item::none, down, unknown, 800) == Item::none);
+        assert(step(other(i), down, belt, 900) == Item::none);
+        assert(step(other(i), drawing, hand, 1100) == other(i));
+        assert(step(other(i), up, hand, 1450) == other(i));
+    }
+    std::cout << "Camera OK: 1P/3P, arm visibility, skeleton replacement, belt and both hand models\n";
+}
 
 static void regression(Item i) {
     DrawSync sync;
@@ -93,6 +180,7 @@ static int shiftedReplay(const Trace& t) {
             assert(sample.score()>100.f);
             bool marker=sent && f>=t.marker && f<t.marker+stride;
             auto v=sync.step(t.item,pose,hand,sample,f*1000/60,marker);
+            checkModels(v, f % 2 == 0);
             assert(!sync.fallback);
             if (marker) assert(sync.usedMarker && v.inHand==t.item);
             if (v.inHand==t.item && first<0) first=f;
@@ -120,6 +208,7 @@ static int skippedReplay(const Trace& t) {
             // Зайва рання подія та справжній маркер після паузи в оновленнях.
             const bool marker=f==0 || (sent && f==t.marker+end);
             auto v=sync.step(t.item,pose,hand,sample,f*1000/60,marker);
+            checkModels(v, f % 2 == 0);
             assert(!sync.fallback);
             if (v.inHand==t.item && first<0) first=f;
             if (first>=0) assert(v.inHand==t.item);
@@ -138,13 +227,21 @@ static void replay(const char* filename) {
     std::string sex, kind;
     int frame, marker;
     float gap, angle, y;
-    while (in >> sex >> kind >> frame >> marker >> gap >> angle >> y) {
+    std::string row;
+    while (std::getline(in,row)) {
+        std::istringstream input(row);
+        input >> sex >> kind >> frame >> marker >> gap >> angle >> y;
+        assert(input);
+        float z = 0;
+        const auto style = input.eof() ? CarryStyle::hip : CarryStyle::back;
+        if (style == CarryStyle::back) { input >> z; assert(input); }
         assert(kind=="1H" || kind=="2H");
         auto& t = traces[sex+kind];
         t.item = kind=="1H" ? Item::one : Item::two;
         t.marker = marker;
         assert(frame == static_cast<int>(t.samples.size()));
-        t.samples.push_back({gap*gap, std::cos(angle * std::numbers::pi_v<float>/180.f), y});
+        t.samples.push_back({gap*gap, std::cos(angle * std::numbers::pi_v<float>/180.f), y,
+                             GripMatch::crossing(style, t.item, z)});
     }
     assert(in.eof() && traces.size()==4);
     int runs=0, shifted=0, skipped=0;
@@ -160,6 +257,7 @@ static void replay(const char* filename) {
                 int first=-1;
                 for (int f=start; f<static_cast<int>(t.samples.size()); f+=stride) {
                     auto v=sync.step(t.item, early ? up : drawing, place, t.samples[f], f*1000/60);
+                    checkModels(v, f % 2 == 0);
                     assert(v.hideNative && !sync.fallback);
                     if (v.inHand==t.item && first<0) first=f;
                     if (first>=0) assert(v.inHand==t.item);
@@ -170,12 +268,13 @@ static void replay(const char* filename) {
             }
         std::cout << name << ": 60 Hz transfer at frame " << t.marker+1 << '\n';
     }
-    std::cout << runs << " E draw replays OK (60/30/20/15 Hz)\n";
+    std::cout << runs << " draw replays OK (60/30/20/15 Hz) " << filename << '\n';
     std::cout << shifted << " offset replays OK with and without weaponDraw\n";
     std::cout << skipped << " skipped-contact replays OK with and without weaponDraw\n";
 }
 
 int main(int argc, char** argv) {
+    cameraRegression();
     regression(Item::one);
     regression(Item::two);
     std::cout << "Draw sync OK: early attach, missed pose, cancellation, switch, pause, fallback\n";

@@ -18,9 +18,22 @@ struct Sample {
 
 constexpr bool member(Item i) { return i == Item::one || i == Item::two; }
 constexpr Item other(Item i) { return i == Item::one ? Item::two : Item::one; }
-// Сигнали OAR відповідають типу активної катани.
-constexpr int animationSignal(Item item) {
-    return item == Item::one ? 1 : item == Item::two ? 2 : 0;
+enum class CarryStyle { hip, back };
+constexpr CarryStyle requestedStyle(float value) {
+    return value == 1.f ? CarryStyle::back : CarryStyle::hip;
+}
+// MCM змінює бажану посадку. Поточний рух і вся послідовність G
+// мають завершитися з тією посадкою, з якої вони розпочалися.
+constexpr CarryStyle nextStyle(CarryStyle current, CarryStyle requested, Phase phase,
+                               Pose pose, bool waitingForGrip) {
+    if (phase == Phase::off) return requested;
+    if (phase != Phase::idle || (pose != Pose::down && pose != Pose::up) || waitingForGrip)
+        return current;
+    return requested;
+}
+constexpr int animationSignal(Item item, CarryStyle style = CarryStyle::hip) {
+    if (!member(item)) return 0;
+    return (style == CarryStyle::back ? 2 : 0) + (item == Item::one ? 1 : 2);
 }
 
 // Skyrim.esm, EDID Unarmed. Інші записи WEAP із тим самим типом анімації

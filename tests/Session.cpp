@@ -196,11 +196,56 @@ void manualSelection() {
 }
 
 int main() {
+    PendingRefresh refresh;
+    assert(!refresh.take());
+    refresh.request();
+    refresh.request();
+    assert(refresh.take() && !refresh.take());
+    refresh.request();
+    assert(refresh.take());
+    refresh.request();
+    assert(refresh.take() && !refresh.take());
     manualSelection();
     onePress();
     lostCommand();
     static_assert(animationSignal(Item::one)==1 && animationSignal(Item::two)==2);
     static_assert(animationSignal(Item::other)==0 && animationSignal(Item::none)==0);
+    constexpr auto back = CarryStyle::back, hip = CarryStyle::hip;
+    static_assert(requestedStyle(1.f)==back && requestedStyle(0.f)==hip);
+    static_assert(requestedStyle(-1.f)==hip && requestedStyle(2.f)==hip);
+    static_assert(animationSignal(Item::one,back)==3 && animationSignal(Item::two,back)==4);
+    static_assert(animationSignal(Item::none,back)==0 && animationSignal(Item::other,back)==0);
+    for (auto current : {hip,back}) {
+        const auto target = current == hip ? back : hip;
+        // Зміна налаштування в MCM під час G з оголеною катаною.
+        for (unsigned start : {1u,2u}) {
+            Run r;
+            r.f.right=start; r.f.pose=Pose::up; r.tick();
+            r.tick(Action::lower,true);
+            auto chosen = [&] {
+                return nextStyle(current,target,r.session.control.phase,r.f.pose,
+                                 r.waitingForGrip(r.session.control.selected,r.f.pose));
+            };
+            r.f.pose=Pose::lowering; assert(chosen()==current); r.tick();
+            r.f.pose=Pose::down; assert(chosen()==current); r.tick(Action::equip);
+            r.f.right=3-start; assert(chosen()==current); r.tick(Action::draw);
+            r.f.pose=Pose::drawing; assert(chosen()==current); r.tick();
+            r.f.pose=Pose::up; r.gripBusy=true; r.tick(Action::ready);
+            assert(chosen()==current);
+            r.gripBusy=false; assert(chosen()==target);
+            r.tick();
+            assert(r.active()=="ab" && !r.session.queued());
+            assert(animationSignal(r.session.control.selected,target)==int(3-start)+(target==back ? 2 : 0));
+        }
+        for (auto pose : {Pose::down,Pose::up,Pose::drawing,Pose::lowering}) {
+            assert(nextStyle(current,target,Phase::off,pose,false)==target);
+            const bool stable = pose==Pose::down || pose==Pose::up;
+            assert(nextStyle(current,target,Phase::idle,pose,false)==(stable ? target : current));
+            assert(nextStyle(current,target,Phase::idle,pose,true)==current);
+            for (auto phase : {Phase::lowering,Phase::equipping,Phase::drawing,Phase::recovering,Phase::blocked})
+                assert(nextStyle(current,target,phase,pose,false)==current);
+        }
+    }
     for (unsigned gap : {0u,unarmed,1u}) for (auto left : {0u,2u,99u}) {
         Run r;
         r.f.right=3; r.tick();

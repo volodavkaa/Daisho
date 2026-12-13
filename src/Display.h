@@ -2,15 +2,20 @@
 #include "Session.h"
 #include "Diagnostics.h"
 #include "DrawSync.h"
+#include "HandView.h"
 #include "Scabbards.h"
 #include <RE/Skyrim.h>
 #include <RE/B/BSModelDB.h>
+#include <RE/P/PlayerCamera.h>
 #include <format>
 
 namespace daisho {
 class Display {
     using Node = RE::NiPointer<RE::NiNode>;
-    Node belt, grip, pelvisBone, weaponBone;
+    Node belt, grip, mountBone, weaponBone;
+    CarryStyle mountedStyle = CarryStyle::hip;
+    bool mountedFemale{};
+    RE::NiPointer<RE::NiAVObject> firstArm;
     std::int64_t nextBones{}, nextDiscovery{};
     std::string issue;
     bool bad(const char* reason) {
@@ -34,7 +39,8 @@ class Display {
         if (!(target.scale > .001f && weapon.world.scale > .001f)) return {};
         const auto delta = target.Invert() * weapon.world;
         const auto& r = delta.rotate.entry;
-        return {delta.translate.SqrLength(), .5f * (r[0][0] + r[1][1] + r[2][2] - 1.f), delta.translate.y};
+        const float across = GripMatch::crossing(mountedStyle, right, delta.translate.z);
+        return {delta.translate.SqrLength(), .5f * (r[0][0] + r[1][1] + r[2][2] - 1.f), delta.translate.y, across};
     }
 
     static ShapeKey shapeKey(RE::NiAVObject* obj) {
@@ -57,12 +63,6 @@ class Display {
         }
         return {data.rendererData, counts.vertexCount, counts.triangleCount, bound.center.x,
                 bound.center.y, bound.center.z, bound.radius, diffuse};
-    }
-
-    static bool attachedTo(const RE::NiAVObject* child, const RE::NiAVObject* root) {
-        for (auto* p = child; p; p = p->parent)
-            if (p == root) return true;
-        return false;
     }
 
     void scanScabbards(RE::NiAVObject* root, RE::BipedAnim& biped, RE::TESObjectWEAP* const pair[2],
@@ -118,6 +118,30 @@ class Display {
         std::memcpy(t.rotate.entry, rotations[i], sizeof(t.rotate.entry));
         t.translate = i ? RE::NiPoint3{-18.249170f,14.338461f,19.663700f}
                         : RE::NiPoint3{-21.305885f,13.935218f,9.351498f};
+        return t;
+    }
+
+    // R2 у просторі NPC Spine2 [Spn2]. Другий набір враховує motion_mount.py.
+    static RE::NiTransform backPlacement(int i, bool female) {
+        struct Mount { float rotation[3][3]; float x, y, z; };
+        static constexpr Mount r2[2][2] = {
+            {
+                {{{-.85264016f,-.52248882f,.00319174f},{-.08173678f,.12734641f,-.98848469f},{.51606574f,-.84308263f,-.15128722f}},
+                 15.50890645f,-20.71533788f,22.44781618f},
+                {{{.906520f,-.390731f,.159844f},{-.111315f,.143999f,.983297f},{-.407222f,-.909172f,.087044f}},
+                 13.341749f,-16.824497f,33.032097f}
+            },
+            {
+                {{{-.85264016f,-.52248882f,.00319174f},{-.02506850f,.03480574f,-.99907964f},{.52189685f,-.85193544f,-.04277478f}},
+                 15.50890645f,-17.65259391f,24.74473056f},
+                {{{.906520f,-.390731f,.159844f},{-.15498637f,.04416440f,.98692882f},{-.39268309f,-.91944491f,-.02052183f}},
+                 13.341749f,-12.6326013f,34.8425183f}
+            }
+        };
+        const auto& m = r2[female][i];
+        RE::NiTransform t;
+        std::memcpy(t.rotate.entry, m.rotation, sizeof(t.rotate.entry));
+        t.translate = RE::NiPoint3{m.x, m.y, m.z};
         return t;
     }
 
@@ -179,7 +203,7 @@ class Display {
         if (duplicates.keys.size() == before) return bad("missing Scb");
         if (!flow) {
             if (!blades) return bad("missing visible blade");
-            group->local = placement(i);
+            group->local = mountedStyle == CarryStyle::back ? backPlacement(i, mountedFemale) : placement(i);
         } else {
             auto* anchor = flow->GetObjectByName(i ? "2H - Lower" : "1H - Upper");
             if (!anchor || !anchor->AsNode()) return bad("missing fitted anchor");
@@ -216,8 +240,9 @@ public:
         if (grip && grip->parent) grip->parent->DetachChild(grip.get());
         belt.reset();
         grip.reset();
-        pelvisBone.reset();
+        mountBone.reset();
         weaponBone.reset();
+        firstArm.reset();
         nextBones = nextDiscovery = 0;
         for (auto& node : stored) node.reset();
         for (auto& node : carried) node.reset();
@@ -239,7 +264,7 @@ public:
     }
 
     Shown show(RE::PlayerCharacter& player, RE::TESObjectWEAP* const pair[2], Item right, Pose pose,
-              std::int64_t now, bool switching, const std::string& fit, bool marker) {
+              std::int64_t now, bool switching, const std::string& fit, bool marker, CarryStyle style) {
         auto* root = player.Get3D(false);
         const auto& biped = player.GetBiped(false);
         if (!root || !biped) {
@@ -250,24 +275,34 @@ public:
             auto* obj = root->GetObjectByName(name);
             return obj ? obj->AsNode() : nullptr;
         };
-        auto* pelvis = pelvisBone.get();
+        const bool back = style == CarryStyle::back;
+        auto* mount = mountBone.get();
         auto* weapon = weaponBone.get();
-        const bool refresh = now >= nextBones || !attachedTo(pelvis, root) || !attachedTo(weapon, root);
+        const bool refresh = mountedStyle != style || now >= nextBones ||
+                             !attachedTo(mount, root) || !attachedTo(weapon, root);
+        bool female = mountedFemale;
         if (refresh) {
-            pelvis = getNode("NPC Pelvis [Pelv]");
+            const auto* base = back ? player.GetActorBase() : nullptr;
+            female = base && base->GetSex() == RE::SEX::kFemale;
+            const char* bone = back ? "NPC Spine2 [Spn2]" : "NPC Pelvis [Pelv]";
+            mount = getNode(bone);
             weapon = getNode("WEAPON");
             if (!weapon) weapon = getNode("Weapon");
-            if (!pelvis || !weapon) {
-                issue = !pelvis ? "missing NPC Pelvis [Pelv]" : "missing WEAPON";
+            if (!mount || !weapon) {
+                issue = std::string("missing ") + (!mount ? bone : "WEAPON");
                 return Shown::unavailable;
             }
         }
-        const bool rebuild = !belt || belt->parent != pelvis || !grip || grip->parent != weapon;
+        const bool rebuild = mountedStyle != style || mountedFemale != female ||
+                             !belt || belt->parent != mount || !grip || grip->parent != weapon;
         if (rebuild) {
             clear();
             issue.clear();
+            mountedStyle = style;
+            mountedFemale = female;
             Node model;
-            if (!fit.empty() && (RE::BSModelDB::Demand(fit.c_str(), model, {}) != RE::BSResource::ErrorCode::kNone || !model)) {
+            // model містить посадку та геометрію E. Для R2 потрібна вихідна довжина обох WEAP.
+            if (!back && !fit.empty() && (RE::BSModelDB::Demand(fit.c_str(), model, {}) != RE::BSResource::ErrorCode::kNone || !model)) {
                 issue = "cannot load fitted NIF " + fit;
                 return Shown::badModel;
             }
@@ -282,15 +317,15 @@ public:
                 if (!addModel(i, path, model.get())) {
                     issue = std::string(i ? "inner " : "outer ") + (path ? path : "(empty)") +
                         " - " + (issue.empty() ? "cannot clone geometry" : issue);
-                    if (!fit.empty()) issue += " (fit " + fit + ")";
+                    if (model) issue += " (fit " + fit + ")";
                     return Shown::badModel;
                 }
             }
-            pelvisBone.reset(pelvis);
+            mountBone.reset(mount);
             weaponBone.reset(weapon);
-            belt->name = "Daisho_Belt";
+            belt->name = back ? "Daisho_Back" : "Daisho_Belt";
             grip->name = "Daisho_Grip";
-            pelvis->AttachChild(belt.get());
+            mount->AttachChild(belt.get());
             weapon->AttachChild(grip.get());
             scans.wake(now);
             RE::NiUpdateData update{};
@@ -298,9 +333,9 @@ public:
             grip->Update(update);
         }
         if (refresh || rebuild) nextBones = now + 1000;
-        // Зберігаємо розмір із пояса незалежно від масштабу кисті XPMSSE.
-        if (weapon->world.scale > .001f && pelvis->world.scale > .001f) {
-            const auto scale = pelvis->world.scale / weapon->world.scale;
+        // Зберігаємо розмір комплекту незалежно від масштабу кисті XPMSSE.
+        if (weapon->world.scale > .001f && mount->world.scale > .001f) {
+            const auto scale = mount->world.scale / weapon->world.scale;
             if (std::abs(grip->local.scale - scale) > .0001f) {
                 grip->local.scale = scale;
                 RE::NiUpdateData update{};
@@ -347,11 +382,9 @@ public:
         native.update(actual, v.hideNative, scans.active(now));
         lastItem = right;
         lastPose = pose;
-        for (int i = 0; i < 2; ++i) {
-            const bool inHand = v.inHand == (i ? Item::two : Item::one);
-            stored[i]->SetAppCulled(inHand);
-            carried[i]->SetAppCulled(!inHand);
-        }
+        const auto* camera = member(v.inHand) ? RE::PlayerCamera::GetSingleton() : nullptr;
+        auto* first = camera && camera->IsInFirstPerson() ? player.Get3D(true) : nullptr;
+        showPair(v, hasFirstPersonHand(first, root, firstArm), stored, carried);
         return Shown::ok;
     }
 };

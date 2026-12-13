@@ -2,9 +2,19 @@
 #include "Controller.h"
 #include "Pairs.h"
 #include <algorithm>
+#include <atomic>
 #include <optional>
 
 namespace daisho {
+// Події спорядження можуть приходити з іншого потоку. Лише tick працює
+// з моделями. Запит, що надійшов після take(), лишається на наступний кадр.
+class PendingRefresh {
+    std::atomic_bool pending{false};
+public:
+    void request() { pending.store(true); }
+    bool take() { return pending.exchange(false); }
+};
+
 // У паузі події вводу можуть взагалі не приходити. Один пропущений
 // проміжок не має вичерпати час на всю зміну спорядження.
 class ActiveClock {

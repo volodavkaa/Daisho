@@ -131,7 +131,8 @@ class Scabbards {
     Object* grip{};
 
     bool excluded(Object* obj) const {
-        return !obj || obj == belt || obj == grip || obj->name == "Daisho_Belt" || obj->name == "Daisho_Grip";
+        return !obj || obj == belt || obj == grip || obj->name == "Daisho_Belt" ||
+               obj->name == "Daisho_Back" || obj->name == "Daisho_Grip";
     }
 
     template<class Skip>
