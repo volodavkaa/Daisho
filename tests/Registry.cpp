@@ -88,6 +88,17 @@ int main() {
     std::cout << "Upgrade OK: skipped two legacy patches and kept the mixed pair\n";
     auto defaults = loadPatches(dir, "config/settings.json");
     assert(defaults.errors.size() == 8 && defaults.settings.matches(false,34));
+    assert(defaults.settings.glideWhileMoving && samples.settings.glideWhileMoving);
+    for (bool glide : {false,true}) {
+        write("input.txt",glide ? R"({"glideWhileMoving":true})" : R"({"glideWhileMoving":false})");
+        auto option = loadPatches(dir,dir/"input.txt");
+        assert(option.errors.size()==8 && option.settings.glideWhileMoving==glide);
+        const bool flow=nextMovingHip(false,true,CarryStyle::hip,Phase::off,Pose::up,false,
+                                      option.settings.glideWhileMoving);
+        assert(animationSignal(Item::one,CarryStyle::hip,flow)==(glide ? 1 : 7));
+        assert(animationSignal(Item::two,CarryStyle::hip,flow)==(glide ? 2 : 8));
+    }
+    std::cout<<"On hip: Glide by default, settings override and OAR signals OK\n";
     assert(!defaults.settings.matches(true,34) && !defaults.settings.matches(false,0));
     write("input.txt", R"({"keyboard":0,"gamepad":"DPadLeft","debug":true})");
     auto input = loadPatches(dir,dir/"input.txt");
@@ -107,10 +118,12 @@ int main() {
     for (unsigned key = 2; key <= 255; ++key)
         assert(input.settings.matches(false,key,static_cast<float>(key)));
     for (auto bad : {R"({"keyboard":256})", R"({"keyboard":1.5})", R"({"gamepad":"bad"})",
-                     R"({"keyboard":-1})", R"({"debug":1})", R"({"typo":0})"}) {
+                     R"({"keyboard":-1})", R"({"debug":1})", R"({"typo":0})",
+                     R"({"glideWhileMoving":"false"})", R"({"glideWhileMoving":0})"}) {
         write("input.txt",bad);
         input = loadPatches(dir,dir/"input.txt");
-        assert(input.errors.size()==9 && input.valid.size()==4 && input.settings.matches(false,34));
+        assert(input.errors.size()==9 && input.valid.size()==4 && input.settings.matches(false,34)
+               && input.settings.glideWhileMoving);
     }
     for (auto& e : patches.errors) std::cout << e << '\n';
     assert(patches.errors.size() == 8 && patches.valid.size() == 4);

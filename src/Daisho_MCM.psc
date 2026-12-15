@@ -11,7 +11,10 @@ Event OnConfigInit()
 EndEvent
 
 Int Function CurrentStyle()
-    If DaishoCarryStyle.GetValue() == 1.0
+    Float value = DaishoCarryStyle.GetValue()
+    If value == 2.0
+        Return 2
+    ElseIf value == 1.0
         Return 1
     EndIf
     Return 0
@@ -44,9 +47,10 @@ Function SetSwitchKey(Int keyCode)
 EndFunction
 
 Event OnPageReset(String page)
-    styles = new String[2]
+    styles = new String[3]
     styles[0] = "On hip"
     styles[1] = "On back"
+    styles[2] = "On rear belt"
     SetCursorFillMode(TOP_TO_BOTTOM)
     AddHeaderOption("Katana pair")
     styleOption = AddMenuOption("Carry position", styles[CurrentStyle()])
@@ -89,7 +93,7 @@ Event OnOptionMenuOpen(Int option)
 EndEvent
 
 Event OnOptionMenuAccept(Int option, Int index)
-    If option == styleOption && index >= 0 && index < 2
+    If option == styleOption && index >= 0 && index < styles.Length
         DaishoCarryStyle.SetValue(index as Float)
         SetMenuOptionValue(option, styles[index])
     EndIf

@@ -31,11 +31,14 @@ bool hasFirstPersonHand(Object* first, Object* world, Ref& arm) {
 
 // Порожні піхви визначає момент захвату, незалежно від камери.
 template<class Node>
-void showPair(const Visibility& view, bool firstPersonHand, const Node (&stored)[2], const Node (&carried)[2]) {
+void showPair(const Visibility& view, bool firstPersonHand, const Node (&stored)[2], const Node (&carried)[2],
+              bool guided=false) {
     for (int i = 0; i < 2; ++i) {
         const bool inHand = view.inHand == (i ? Item::two : Item::one);
-        stored[i]->SetAppCulled(inHand);
-        carried[i]->SetAppCulled(!inHand || firstPersonHand);
+        // До повного виходу показуємо одну рухому копію в групі піхов.
+        // Власні руки 1P приховують обидві копії активного предмета.
+        stored[i]->SetAppCulled(inHand && (!guided || firstPersonHand));
+        carried[i]->SetAppCulled(!inHand || firstPersonHand || guided);
     }
 }
 }

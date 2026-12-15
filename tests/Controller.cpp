@@ -121,6 +121,8 @@ int main() {
         g2.s.right = Item::none;
         g2.check(none, true);
         g2.s.right = other(i);
+        g2.check(none);
+        g2.s.ms += 18;
         g2.check(draw);
         g2.check(none, true);
         g2.s.pose = Pose::drawing;
@@ -138,6 +140,8 @@ int main() {
             }
             if (phase >= 2) {
                 cancel.s.right = other(i);
+                cancel.check(none);
+                cancel.s.ms += 18;
                 cancel.check(draw);
             }
             auto timeout = cancel;

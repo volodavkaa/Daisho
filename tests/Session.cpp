@@ -22,10 +22,10 @@ struct Run {
     Frame f{1,0,Pose::down,0};
     int fails{}, attempts{}, reads{}, clears{};
     Shown status{Shown::badModel};
-    bool gripBusy{};
+    bool gripBusy{}, beltBusy{};
     std::optional<DrawSync> sync;
     bool waitingForGrip(Item right,Pose pose) const {
-        return sync ? sync->waitingForGrip(right,pose) : gripBusy && pose==Pose::up;
+        return beltBusy || (sync ? sync->waitingForGrip(right,pose) : gripBusy && pose==Pose::up);
     }
     void clear() { ++clears; if (sync) sync.emplace(); }
     void failed(const Pair&,std::int64_t delay) { assert(delay >= 500 && delay <= 30000); }
@@ -47,6 +47,12 @@ struct Run {
         f.dirty=false;
     }
     std::string active() const { return session.active ? session.active->file : "-"; }
+    void redraw(bool key=false) {
+        tick(Action::none,key);
+        assert(session.control.phase==Phase::drawing);
+        tick(Action::none,key,false,33);
+        tick(Action::draw,key,false,1);
+    }
     void begin() {
         f.right=2; f.left=2; f.pose=Pose::up;
         tick();
@@ -62,46 +68,49 @@ void onePress() {
         r.tick();
         r.f.pose=Pose::drawing;
         r.tick(Action::none,true);
-        assert(r.session.queued());
+        assert(!r.session.queued());
         r.f.pose=Pose::up; r.gripBusy=true;
-        for (int ms=0;ms<1100;ms+=dt) r.tick(Action::none,false,false,dt);
-        assert(r.session.queued());
+        for (int ms=0;ms<1100;ms+=dt) r.tick(Action::none,true,false,dt);
+        assert(!r.session.queued());
         r.gripBusy=false;
-        r.tick(Action::lower);
+        r.tick();
+        r.tick(Action::lower,true);
         assert(!r.session.queued());
         r.f.pose=Pose::lowering; r.tick(Action::none,true);
         r.f.pose=Pose::down; r.tick(Action::equip);
-        r.f.right=3-first; r.tick(Action::draw,true);
+        r.f.right=3-first; r.redraw(true);
         r.f.pose=Pose::drawing; r.tick(Action::none,true);
         r.f.pose=Pose::up; r.tick(Action::ready);
         r.tick();
         assert(!r.session.queued() && r.session.control.phase==Phase::idle);
         r.f.pose=Pose::lowering; r.tick(Action::none,true);
         r.tick(Action::none,true);
-        r.f.pose=Pose::down; r.tick(Action::equip);
+        r.f.pose=Pose::down; r.tick();
+        r.tick(Action::equip,true);
         r.f.right=first; r.tick(Action::ready);
         r.tick();
     }
     Run first; first.tick(Action::none,true); first.tick(Action::equip);
     Run menu; menu.tick(); menu.tick(Action::none,true,true); menu.tick(Action::equip);
     Run late; late.tick(); late.f.pose=Pose::up; late.gripBusy=true;
-    late.tick(Action::none,true); late.gripBusy=false; late.tick(Action::lower);
+    late.tick(Action::none,true); late.gripBusy=false; late.tick(); late.tick(Action::lower,true);
     // Справжній DrawSync без сигналу контакту. Гра вже повертає kDrawn.
     for (int dt : {7,16,33,67}) {
         Run early; early.sync.emplace(); early.tick();
         early.f.pose=Pose::drawing; early.tick();
         early.f.pose=Pose::up; early.tick(Action::none,true,false,dt);
-        assert(early.session.queued());
+        assert(!early.session.queued());
         for (int ms=dt;ms<1100;ms+=dt) early.tick(Action::none,false,false,dt);
-        assert(early.sync->fallback && early.session.queued());
-        early.tick(Action::lower);
+        assert(early.sync->fallback && !early.session.queued());
+        early.tick();
+        early.tick(Action::lower,true);
         assert(!early.session.queued());
     }
     Run manual; manual.tick(); manual.f.right=2; manual.tick(Action::none,true);
     manual.tick(Action::equip);
     for (int reason=0;reason<7;++reason) {
         Run r;
-        r.tick(); r.f.pose=Pose::drawing; r.tick(Action::none,true);
+        r.tick(Action::none,true);
         assert(r.session.queued());
         r.f.pose=Pose::up;
         switch(reason) {
@@ -121,7 +130,45 @@ void onePress() {
     }
     Run bad; bad.fails=1; bad.tick(Action::none,true); bad.tick();
     assert(bad.active()=="ac" && !bad.session.queued());
-    std::cout << "G buffer OK: 1H + 2H, both directions, 4 rates, grip, manual draw/return, menu, cancellation\n";
+    std::cout << "G lock OK: 1H + 2H, both directions, 4 rates, grip, manual draw/return, menu, cancellation\n";
+}
+
+void rapidInput() {
+    for (unsigned first : {1u,2u}) for (int dt : {7,16,33,67}) for (int period : {1,2,4,8}) {
+        Run r;
+        r.f.right=first; r.f.pose=Pose::up; r.tick();
+        r.tick(Action::lower,true);
+        auto spam = [&](int length) {
+            const int reads=r.reads;
+            for (int i=0;i*dt<length;++i) {
+                r.tick(Action::none,i%period==0,false,dt);
+                assert(!r.session.queued());
+            }
+            assert(r.reads==reads);
+        };
+        r.f.pose=Pose::lowering; spam(800);
+        r.f.pose=Pose::down; r.beltBusy=true; spam(320);
+        r.beltBusy=false; r.tick(Action::equip,true);
+        r.f.right=0; r.tick(Action::none,true);
+        r.f.right=3-first; r.redraw(true);
+        r.f.pose=Pose::drawing; spam(600);
+        r.f.pose=Pose::up; r.beltBusy=true; r.tick(Action::ready,true);
+        spam(450);
+        r.beltBusy=false; r.tick();
+        assert(!r.session.queued() && r.session.control.phase==Phase::idle);
+        r.tick(Action::lower,true);
+    }
+    for (int reason=0; reason<4; ++reason) {
+        Run r; r.begin(); r.f.pose=Pose::down; r.tick(Action::equip);
+        r.f.right=1; r.f.left=0; r.tick();
+        if (reason==0) r.f.pose=Pose::drawing; // Рушій уже почав рух.
+        if (reason==1) r.f.right=2;
+        if (reason==2) r.owned.erase(1), r.f.dirty=true;
+        r.tick(Action::none,false,reason==3,35);
+        r.tick(Action::none,false,false,500);
+        assert(!r.session.queued());
+    }
+    std::cout<<"G spam OK: 32 runs, fresh press only, stable OAR signal, automatic draw and cancellation\n";
 }
 
 void lostCommand() {
@@ -138,7 +185,7 @@ void lostCommand() {
     retry(Action::lower);
     r.f.pose=Pose::down; r.tick(Action::equip);
     retry(Action::equip);
-    r.f.right=2; r.tick(Action::draw);
+    r.f.right=2; r.redraw();
     retry(Action::draw);
     r.f.pose=Pose::up; r.tick(Action::ready);
     r.tick(); assert(!r.session.control.retries);
@@ -148,7 +195,7 @@ void lostCommand() {
     progress.f.pose=Pose::down; progress.tick(Action::equip);
     progress.f.right=0; progress.tick();
     progress.f.right=2; progress.tick(Action::none,false,false,600);
-    progress.f.right=1; progress.f.left=0; progress.tick(Action::draw);
+    progress.f.right=1; progress.f.left=0; progress.redraw();
     progress.f.pose=Pose::drawing; progress.tick(Action::none,false,false,600);
     progress.f.pose=Pose::up; progress.tick(Action::ready);
     Run lost; lost.tick(); lost.tick(Action::equip,true);
@@ -195,7 +242,185 @@ void manualSelection() {
     std::cout<<"Manual selection OK: 1H + 2H, G, menu, transient slots and fallback\n";
 }
 
+void movingHipSwitch() {
+    constexpr auto hip=CarryStyle::hip;
+    static_assert(animationSignal(Item::one,hip,true)==7 && animationSignal(Item::two,hip,true)==8);
+    static_assert(animationSignal(Item::none,hip,true)==0 && animationSignal(Item::other,hip,true)==0);
+    for (auto style:{CarryStyle::back,CarryStyle::rearBelt}) {
+        for (bool glide:{false,true})
+            assert(!nextMovingHip(true,true,style,Phase::idle,Pose::up,false,glide));
+        for (auto item:{Item::one,Item::two})
+            assert(animationSignal(item,style,true)==animationSignal(item,style));
+    }
+    for (bool moving:{false,true}) {
+        for (auto pose:{Pose::drawing,Pose::lowering})
+            assert(nextMovingHip(moving,!moving,hip,Phase::idle,pose,false,false)==moving);
+        assert(nextMovingHip(moving,!moving,hip,Phase::idle,Pose::up,true,false)==moving);
+        assert(nextMovingHip(moving,!moving,hip,Phase::idle,Pose::up,false,false)==!moving);
+        for (auto pose:{Pose::down,Pose::up,Pose::drawing,Pose::lowering})
+            for (auto phase:{Phase::off,Phase::idle,Phase::lowering,Phase::equipping,Phase::drawing})
+                for (bool waiting:{false,true})
+                    assert(!nextMovingHip(true,moving,hip,phase,pose,waiting,true));
+    }
+    int switches=0,cancels=0;
+    for (unsigned first:{1u,2u}) for (int dt:{16,25,33,50})
+    for (bool moving:{false,true}) for (bool glide:{false,true}) {
+        const bool expectedFlow=moving && !glide;
+        for (int cutoff:{0,1,2,3}) {
+            Run r;
+            r.f.right=first;
+            r.f.pose=Pose::up;
+            bool useFlow=false;
+            auto tick=[&](Action expected,bool inMotion,bool key=true,int delay=0) {
+                useFlow=nextMovingHip(useFlow,inMotion,hip,r.session.control.phase,r.f.pose,false,glide);
+                assert(useFlow==expectedFlow);
+                r.f.hip=!useFlow;
+                r.tick(expected,key,false,delay ? delay : dt);
+                assert(!r.session.queued());
+                const auto item=r.f.right==1 ? Item::one : Item::two;
+                assert(animationSignal(item,hip,useFlow)==int(r.f.right)+(expectedFlow ? 6 : 0));
+            };
+            tick(Action::none,moving,false);
+            tick(Action::lower,moving);
+            r.f.pose=Pose::lowering;
+            const int contact=first==1 ? 1000 : (expectedFlow ? 833 : 1567);
+            for (int t=dt;t<contact;t+=dt) tick(Action::none,cutoff==1 ? !moving : moving);
+            if (!cutoff) {
+                // Повернення kDrawn через три секунди без kSheathed, як у журналі.
+                for (int t=contact;t<3100;t+=dt) tick(Action::none,!moving);
+                r.f.pose=Pose::up;
+                tick(Action::none,!moving);
+                assert(r.session.control.phase==Phase::idle && r.session.control.selected==static_cast<Item>(first));
+                ++cancels;
+                continue;
+            }
+            r.f.pose=Pose::down;
+            tick(Action::equip,!moving);
+            r.f.right=3-first;
+            tick(Action::none,cutoff==2 ? !moving : moving);
+            tick(Action::none,!moving,true,expectedFlow ? 33 : 15);
+            tick(Action::draw,!moving,true,1);
+            r.f.pose=Pose::drawing;
+            tick(Action::none,cutoff==3 ? !moving : moving);
+            r.f.pose=Pose::up;
+            tick(Action::ready,!moving);
+            assert(r.session.control.phase==Phase::idle);
+            ++switches;
+        }
+    }
+    assert(switches==96 && cancels==32);
+    std::cout<<"Hip Flow/Glide G: locked across "<<switches<<" switches, "<<cancels<<" cancellations OK\n";
+}
+
+void w3Return() {
+    constexpr int delay=263;
+    for (unsigned first:{1u,2u}) for (int dt:{7,16,25,33,50,67}) {
+        for (int busyFor:{0,1,180,315,410}) {
+            Run r;
+            r.f.returnDelayMs=delay;
+            r.f.right=first;
+            r.f.pose=Pose::up;
+            r.tick();
+            r.tick(Action::lower,true);
+            r.f.pose=Pose::lowering;
+            r.tick(Action::none,true,false,dt);
+            r.f.pose=Pose::down;
+            // Немає зразка, втрата трекера на другому кадрі або повільна рука.
+            for (int elapsed=0; ; elapsed+=dt) {
+                r.beltBusy=elapsed<busyFor;
+                const bool free=elapsed>=delay && !r.beltBusy;
+                r.tick(free ? Action::equip : Action::none,true,false,dt);
+                assert(!r.session.queued());
+                if (free) break;
+                assert(r.session.control.phase==Phase::lowering);
+            }
+            r.f.right=3-first;
+            r.redraw(true);
+            r.f.pose=Pose::drawing; r.tick(Action::none,true);
+            r.f.pose=Pose::up; r.tick(Action::ready,true);
+            r.tick();
+            assert(!r.session.queued() && r.session.control.phase==Phase::idle);
+        }
+        // Ручне вкладання і вибір на поясі не дають автоматичної команди draw.
+        Run r;
+        r.f.returnDelayMs=delay;
+        r.f.right=first;
+        r.f.pose=Pose::up; r.tick();
+        r.f.pose=Pose::lowering; r.tick();
+        r.f.pose=Pose::down; r.tick();
+        r.tick(Action::equip,true);
+        r.f.right=3-first; r.tick(Action::ready);
+        r.tick(Action::none,false,false,500);
+    }
+    for (int cancel:{0,1,2,3}) {
+        Run r;
+        r.f.returnDelayMs=delay; r.begin();
+        r.f.pose=Pose::down; r.tick();
+        r.tick(Action::none,true,false,262);
+        if (cancel==0) r.tick(Action::none,false,true);
+        if (cancel==1) { r.owned.erase(1); r.f.dirty=true; r.tick(); }
+        if (cancel==2) { r.f.pose=Pose::drawing; r.tick(); }
+        if (cancel==3) r.session.load(r);
+        r.f.pose=Pose::down; r.tick(Action::none,false,false,500);
+        assert(!r.session.queued() && r.session.control.settleUntil==0);
+    }
+    std::cout<<"W3 G: 60 returns, missing samples, late release, spam, manual and cancellation OK\n";
+}
+
 int main() {
+    w3Return();
+    movingHipSwitch();
+    // У Hip перехід на нове спорядження очікує окреме оновлення OAR.
+    for(unsigned first:{1u,2u}) for(int dt:{7,16,21,25,32,50}) {
+        Run r;
+        r.f.hip=true;
+        r.f.right=first;
+        r.f.pose=Pose::up;
+        r.tick();
+        r.tick(Action::lower,true);
+        r.f.pose=Pose::lowering;
+        r.tick();
+        r.f.pose=Pose::down;
+        r.beltBusy=true;
+        for(int i=0;i<5;++i) r.tick(Action::none,true,false,dt);
+        r.beltBusy=false;
+        r.tick(Action::equip,true,false,dt);
+        r.f.right=3-first;
+        r.tick(Action::none,true,false,dt);
+        for(int t=dt;t<16;t+=dt) r.tick(Action::none,true,false,dt);
+        r.tick(Action::draw,true,false,dt);
+        assert(!r.session.queued());
+    }
+    std::cout<<"Hip G: both directions, 6 frame intervals, OAR tick and spam OK\n";
+    // Одна G від 2H до 1H. Поки Glide ще вкладає 2H, короткий
+    // kDrawn не скасовує перехід і не породжує нової команди.
+    {
+        Run r;
+        r.begin();
+        r.f.returningToBelt=true;
+        r.f.pose=Pose::up;
+        r.beltBusy=true;
+        for(int i=0;i<4;++i) r.tick(Action::none,true,false,25);
+        assert(r.session.control.phase==Phase::lowering);
+        r.f.pose=Pose::down;
+        r.tick();
+        r.beltBusy=false;
+        r.f.returningToBelt=false;
+        r.tick(Action::equip);
+        r.f.right=1;
+        r.f.left=0;
+        r.redraw();
+    }
+    {
+        Run r;
+        r.begin();
+        r.f.pose=Pose::up;
+        r.f.returningToBelt=true;
+        r.tick();
+        r.f.returningToBelt=false;
+        r.tick();
+        assert(r.session.control.phase==Phase::idle && r.session.control.selected==Item::two);
+    }
     PendingRefresh refresh;
     assert(!refresh.take());
     refresh.request();
@@ -207,16 +432,50 @@ int main() {
     assert(refresh.take() && !refresh.take());
     manualSelection();
     onePress();
+    rapidInput();
     lostCommand();
     static_assert(animationSignal(Item::one)==1 && animationSignal(Item::two)==2);
     static_assert(animationSignal(Item::other)==0 && animationSignal(Item::none)==0);
     constexpr auto back = CarryStyle::back, hip = CarryStyle::hip;
     static_assert(requestedStyle(1.f)==back && requestedStyle(0.f)==hip);
-    static_assert(requestedStyle(-1.f)==hip && requestedStyle(2.f)==hip);
+    constexpr auto rear = CarryStyle::rearBelt;
+    for (unsigned start : {1u,2u}) {
+        Run r;
+        r.f.right=start;
+        r.f.pose=Pose::up;
+        r.tick();
+        r.tick(Action::lower,true);
+        r.f.pose=Pose::lowering;
+        r.tick();
+        r.f.pose=Pose::down;
+        r.beltBusy=true;
+        const auto reads=r.reads;
+        for (int i=0;i<18;++i) r.tick();
+        assert(r.session.control.phase==Phase::lowering && r.reads==reads);
+        r.beltBusy=false;
+        r.tick(Action::equip);
+        r.f.right=3-start;
+        r.redraw();
+        r.f.pose=Pose::drawing;
+        r.tick();
+        r.f.pose=Pose::up;
+        r.tick(Action::ready);
+        r.beltBusy=true;
+        r.tick(Action::none,true);
+        for (int i=0;i<15;++i) r.tick();
+        assert(!r.session.queued());
+        r.beltBusy=false;
+        r.tick();
+        r.tick(Action::lower,true);
+    }
+    static_assert(requestedStyle(-1.f)==hip && requestedStyle(2.f)==rear);
+    static_assert(requestedStyle(3.f)==hip && requestedStyle(1.5f)==hip);
+    static_assert(animationSignal(Item::one,rear)==5 && animationSignal(Item::two,rear)==6);
+    static_assert(animationSignal(Item::other,rear)==0 && animationSignal(Item::none,rear)==0);
     static_assert(animationSignal(Item::one,back)==3 && animationSignal(Item::two,back)==4);
     static_assert(animationSignal(Item::none,back)==0 && animationSignal(Item::other,back)==0);
-    for (auto current : {hip,back}) {
-        const auto target = current == hip ? back : hip;
+    for (auto current : {hip,back,rear}) for (auto target : {hip,back,rear}) {
+        if (target == current) continue;
         // Зміна налаштування в MCM під час G з оголеною катаною.
         for (unsigned start : {1u,2u}) {
             Run r;
@@ -228,14 +487,14 @@ int main() {
             };
             r.f.pose=Pose::lowering; assert(chosen()==current); r.tick();
             r.f.pose=Pose::down; assert(chosen()==current); r.tick(Action::equip);
-            r.f.right=3-start; assert(chosen()==current); r.tick(Action::draw);
+            r.f.right=3-start; assert(chosen()==current); r.redraw();
             r.f.pose=Pose::drawing; assert(chosen()==current); r.tick();
             r.f.pose=Pose::up; r.gripBusy=true; r.tick(Action::ready);
             assert(chosen()==current);
             r.gripBusy=false; assert(chosen()==target);
             r.tick();
             assert(r.active()=="ab" && !r.session.queued());
-            assert(animationSignal(r.session.control.selected,target)==int(3-start)+(target==back ? 2 : 0));
+            assert(animationSignal(r.session.control.selected,target)==int(3-start)+2*static_cast<int>(target));
         }
         for (auto pose : {Pose::down,Pose::up,Pose::drawing,Pose::lowering}) {
             assert(nextStyle(current,target,Phase::off,pose,false)==target);
@@ -282,7 +541,7 @@ int main() {
         r.f.pose=Pose::down; r.tick(Action::equip);
         r.f.right=gap; r.tick();
         assert(r.session.control.phase==Phase::equipping);
-        r.f.right=1; r.f.left=0; r.tick(Action::draw);
+        r.f.right=1; r.f.left=0; r.redraw();
         r.f.pose=Pose::up; r.tick(Action::ready);
         assert(r.active()=="ab");
     }
@@ -306,7 +565,7 @@ int main() {
         assert(delta==(input ? 0 : 250));
         r.tick(Action::none,false,false,static_cast<int>(delta));
         r.f.pose=Pose::down; r.tick(Action::equip);
-        r.f.right=1; r.f.left=0; r.tick(Action::draw);
+        r.f.right=1; r.f.left=0; r.redraw();
     }
 
     Run fallback; fallback.fails=1; fallback.tick();

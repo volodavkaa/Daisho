@@ -17,6 +17,10 @@ cl /nologo /std:c++20 /EHsc /utf-8 /W4 /Fo:build\Scabbards.obj /Fe:build\Scabbar
 build\ScabbardTests.exe || exit /b 1
 cl /nologo /std:c++20 /EHsc /utf-8 /W4 /Fo:build\DrawSync.obj /Fe:build\DrawSyncTests.exe tests\DrawSync.cpp || exit /b 1
 build\DrawSyncTests.exe || exit /b 1
+for %%T in (GlideCadence BackCatch BackReturn MotionLog Diagnostics) do (
+    cl /nologo /std:c++latest /O2 /EHsc /utf-8 /permissive- /Fo:build\%%T.obj /Fe:build\%%T.exe tests\%%T.cpp || exit /b 1
+    build\%%T.exe || exit /b 1
+)
 call tools\compile_daisho.cmd test || exit /b 1
 if /i "%~1"=="test" exit /b 0
 tools\compile_daisho.cmd core

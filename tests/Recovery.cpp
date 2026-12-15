@@ -37,6 +37,8 @@ struct Session {
         tick(start, Pose::down, equip, true);
         tick(Item::none, Pose::down, none, true);
         if (at == 1) return;
+        tick(other(start), Pose::down, none, true);
+        s.ms += 34;
         tick(other(start), Pose::down, draw, true);
         tick(other(start), Pose::drawing, none, true);
     }

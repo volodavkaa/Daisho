@@ -45,13 +45,54 @@ class Runtime final : public RE::BSTEventSink<RE::InputEvent*>,
     RE::TESGlobal* switchKey{};
     RE::TESGlobal* defaultKey{};
     CarryStyle style = CarryStyle::hip;
+    bool movingHip{};
+    std::int64_t nextIgnoredLog{};
     Display display;
+    struct SwitchLog {
+        std::int64_t key=-1, lower=-1, lowering=-1, seated=-1, equip=-1, slot=-1, draw=-1, drawing=-1;
+        std::int64_t lowerMove=-1, lowerBack=-1;
+        int guidedReturn{};
+        PostureLog posture;
+    } timing;
+
+    void logSwitch(std::int64_t now, bool pressed, Pose pose, Action action, const MovementSample& movement) {
+        if (pressed && timing.key<0 && (session.queued() || action==Action::lower || action==Action::equip))
+            timing.key=now;
+        if (timing.key<0) return;
+        const auto ms=now-timing.key;
+        timing.posture.observe(movement,ms);
+        auto once=[&](std::int64_t& t) { if (t<0) t=ms; };
+        if (action==Action::lower) once(timing.lower);
+        if (pose==Pose::lowering) {
+            once(timing.lowering);
+            // Під час G новий слот може з'явитися до завершального запису Hip.
+            // Як і для ручного вкладання, рахуємо від першого кадру lowering.
+            if (movement.moving && timing.lowerMove<0) timing.lowerMove=ms-timing.lowering;
+            if (movement.backwards && timing.lowerBack<0) timing.lowerBack=ms-timing.lowering;
+            timing.guidedReturn=std::max(timing.guidedReturn,display.guidedReturnTicks());
+        }
+        if (pose==Pose::down) once(timing.seated);
+        if (action==Action::equip) once(timing.equip);
+        if (session.control.phase==Phase::drawing || action==Action::ready) once(timing.slot);
+        if (action==Action::draw) once(timing.draw);
+        if (pose==Pose::drawing) once(timing.drawing);
+        const auto phase=session.control.phase;
+        if (session.queued() || phase==Phase::lowering || phase==Phase::equipping || phase==Phase::drawing) return;
+        diagnostics.trace(std::format(
+            "Switch {} ms={} lowerMs={} loweringMs={} downMs={} equipMs={} slotMs={} drawMs={} drawingMs={} guidedReturn={} lowerMoveMs={} lowerBackMs={} returnWaitMs={} {}",
+            action==Action::ready ? "ready" : "cancel",ms,timing.lower,timing.lowering,
+            timing.seated,timing.equip,timing.slot,timing.draw,timing.drawing,timing.guidedReturn,
+            timing.lowerMove,timing.lowerBack,
+            timing.lower>=0 && timing.seated>=0 && timing.equip>=0 ? timing.equip-timing.seated : -1,
+            timing.posture.summary()));
+        timing={};
+    }
     std::atomic_bool dirty{true};
     std::atomic_bool gearMenu{false};
     std::atomic<RE::FormID> menuEquip{};
     PendingRefresh refresh;
     using GraphSource = RE::BSTEventSource<RE::BSAnimationGraphEvent>;
-    std::atomic<GraphSource*> drawEvent{};
+    std::atomic<GraphSource*> drawEvent{}, sheatheEvent{};
     GraphSource* graphSource{};
     std::int64_t checkGraphAt{};
     bool running{};
@@ -65,14 +106,15 @@ class Runtime final : public RE::BSTEventSink<RE::InputEvent*>,
     struct View {
         Runtime& runtime;
         RE::PlayerCharacter& player;
-        bool marker;
-        void clear() { marker = false; runtime.display.clear(); }
+        bool marker, sheathe;
+        MovementSample movement;
+        void clear() { marker = sheathe = false; runtime.display.clear(); }
         bool waitingForGrip(Item right, Pose pose) const {
             return runtime.display.waitingForGrip(right, pose);
         }
         Shown show(const Pair& pair, Item right, Pose pose, std::int64_t now, bool changing) {
             auto result = runtime.display.show(player, pair.weapons, right, pose, now, changing, pair.model,
-                                               marker, runtime.style);
+                                               marker, sheathe, runtime.style, runtime.movingHip, movement);
             if (result == Shown::ok && runtime.warnings.erase(pair.file))
                 diagnostics.write("INFO", pair.file + " recovered");
             return result;
@@ -128,11 +170,13 @@ class Runtime final : public RE::BSTEventSink<RE::InputEvent*>,
     Result ProcessEvent(const RE::BSAnimationGraphEvent* e, GraphSource* source) override {
         // Обробник анімації не змінює дерево 3D й не читає стан сесії.
         if (e && (e->tag == "weaponDraw" || e->tag == "WeaponDraw")) drawEvent.store(source);
+        if (e && (e->tag == "weaponSheathe" || e->tag == "WeaponSheathe")) sheatheEvent.store(source);
         return nextEvent;
     }
 
     void tick(bool pressed) {
         auto* marker = drawEvent.exchange(nullptr);
+        auto* sheathe = sheatheEvent.exchange(nullptr);
         if (!running) return;
         auto* p = RE::PlayerCharacter::GetSingleton();
         auto* ui = RE::UI::GetSingleton();
@@ -158,16 +202,25 @@ class Runtime final : public RE::BSTEventSink<RE::InputEvent*>,
         if (!session.active && !session.catalog.contains(current)) return;
         if (p->IsDead() || p->AsActorState()->IsSwimming() || p->IsOnMount()) {
             session.clear(display);
+            timing={};
+            movingHip=false;
             signal->value = 0.f;
             return;
         }
-        const auto pose = readPose(p->AsActorState()->GetWeaponState());
+        const auto* state = p->AsActorState();
+        const auto pose = readPose(state->GetWeaponState());
+        const auto& motion = state->actorState1;
+        const bool moving = motion.movingBack || motion.movingForward || motion.movingLeft ||
+                            motion.movingRight || motion.sprinting;
         const auto requested = requestedStyle(carrySetting ? carrySetting->value : 0.f);
-        const auto chosen = nextStyle(style, requested, session.control.phase, pose,
-                                      display.waitingForGrip(session.control.selected, pose));
+        const bool waiting = display.waitingForGrip(session.control.selected, pose);
+        const auto chosen = nextStyle(style, requested, session.control.phase, pose, waiting);
+        movingHip = nextMovingHip(movingHip, moving, chosen, session.control.phase, pose, waiting,
+                                  settings.glideWhileMoving);
         if (chosen != style) {
             style = chosen;
-            diagnostics.write("INFO", style == CarryStyle::back ? "Carry Back" : "Carry Hip");
+            diagnostics.trace(style == CarryStyle::rearBelt ? "Carry Rear Belt" :
+                                      style == CarryStyle::back ? "Carry Back" : "Carry Hip");
             dirty = true;
         }
         const auto left = id(p->GetEquippedObject(true));
@@ -175,26 +228,35 @@ class Runtime final : public RE::BSTEventSink<RE::InputEvent*>,
                              !p->Get3D(false) || !p->GetBiped(false);
         Inventory inventory(*p, session.catalog, preferences);
         if (!blocked && now >= checkGraphAt) watchGraph(*p, now);
-        View view{*this, *p, marker && marker == graphSource && !closed && !blocked && session.active};
+        const bool watching=graphSource && !closed && !blocked && session.active;
+        const MovementSample movement = diagnostics.debug ?
+            MovementSample{moving, bool(motion.movingBack), state->IsSneaking(), state->IsSprinting()} : MovementSample{};
+        View view{*this, *p, watching && marker==graphSource, watching && sheathe==graphSource, movement};
         const auto* before = session.active;
         const auto prior = session.control.phase;
         const bool queued = session.queued();
         const auto picked = closed ? menuEquip.exchange(0) : 0u;
-        auto action = session.step({current, left, pose, now, pressed, closed, dirty.exchange(false), blocked, picked},
+        auto action = session.step({current, left, pose, now, pressed, closed, dirty.exchange(false), blocked, picked,
+                                    display.returningToBelt(session.control.previous),style==CarryStyle::hip && !movingHip,
+                                    style==CarryStyle::rearBelt ? w3::returnDelayMs : 0},
                                    view, [&](Weapon* w) { return inventory.owns(w); });
+        if (diagnostics.debug) logSwitch(now,pressed,pose,action,movement);
         const auto& control = session.control;
         static constexpr std::string_view actions[]{"none","equip","lower","draw","ready","stop"};
+        static constexpr std::string_view phases[]{"off","idle","lowering","equipping","drawing","recovering","blocked"};
+        static constexpr std::string_view poses[]{"down","drawing","up","lowering"};
+        if (diagnostics.debug && pressed && !session.queued() && now>=nextIgnoredLog &&
+            (action==Action::none || prior!=Phase::idle) && !queued) {
+            diagnostics.trace(std::format("Switch ignored phase={} pose={} waiting={} blocked={} menu={}",
+                phases[static_cast<int>(prior)],poses[static_cast<int>(pose)],waiting,blocked,closed));
+            nextIgnoredLog=now+750;
+        }
         if (diagnostics.debug && (prior != control.phase || before != session.active || pressed || closed ||
                                   queued != session.queued() || action != Action::none)) {
-            static constexpr std::string_view phases[]{"off","idle","lowering","equipping","drawing","recovering","blocked"};
-            static constexpr std::string_view poses[]{"down","drawing","up","lowering"};
             diagnostics.trace(std::format("{} R={:08X} L={:08X} key={} menu={} phase={}->{} action={} pose={} blocked={} queued={} retries={}",
                 session.active ? session.active->file : "(inactive)", current, left, pressed, closed,
                 phases[static_cast<int>(prior)], phases[static_cast<int>(control.phase)], actions[static_cast<int>(action)],
                 poses[static_cast<int>(pose)], blocked, session.queued(), control.retries));
-        } else if (!diagnostics.debug && control.retries && action != Action::none && session.active) {
-            diagnostics.write("INFO", std::format("{} retry {} for {}",
-                session.active->file, control.retries, actions[static_cast<int>(action)]));
         }
         if (!session.active || control.phase == Phase::recovering) {
             signal->value = 0.f;
@@ -202,7 +264,7 @@ class Runtime final : public RE::BSTEventSink<RE::InputEvent*>,
         }
         const auto& pair = session.active->weapons;
         const auto hands = readHands(current, left, id(pair[0]), id(pair[1]));
-        signal->value = static_cast<float>(animationSignal(hands.right, style));
+        signal->value = static_cast<float>(animationSignal(hands.right, style, movingHip));
         if (refreshDue && !blocked && !gearMenu && member(hands.right))
             display.afterEquip(*p, pair, now);
         switch (action) {
@@ -226,7 +288,9 @@ class Runtime final : public RE::BSTEventSink<RE::InputEvent*>,
             refresh.request();
             break;
         }
-        case Action::draw: p->DrawWeaponMagicHands(true); break;
+        case Action::draw:
+            p->DrawWeaponMagicHands(true);
+            break;
         case Action::ready:
             if (right && right->GetName()) RE::DebugNotification(right->GetName());
             break;
@@ -274,8 +338,12 @@ class Runtime final : public RE::BSTEventSink<RE::InputEvent*>,
 public:
     void load(bool active) {
         session.load(display);
+        timing={};
+        movingHip=false;
+        nextIgnoredLog=0;
         style = CarryStyle::hip;
         drawEvent = nullptr;
+        sheatheEvent = nullptr;
         graphSource = nullptr;
         checkGraphAt = 0;
         if (signal) signal->value = 0.f;
@@ -293,7 +361,8 @@ public:
     void init() {
         if (auto folder = SKSE::log::log_directory(); !folder || !diagnostics.open(*folder / "Daisho.log"))
             report("cannot open Daisho.log, console diagnostics only");
-        diagnostics.write("INFO", "Daisho 1.3.1 Skyrim " + REL::Module::get().version().string());
+        diagnostics.write("INFO", std::format("Daisho {}.{}.{} Skyrim {}", release.major(), release.minor(),
+                                               release.patch(), REL::Module::get().version().string()));
         auto* data = RE::TESDataHandler::GetSingleton();
         auto* input = RE::BSInputDeviceManager::GetSingleton();
         auto* source = RE::ScriptEventSourceHolder::GetSingleton();
@@ -310,17 +379,18 @@ public:
         settings = patches.settings;
         if (defaultKey) defaultKey->value = static_cast<float>(settings.keyboard);
         diagnostics.debug = settings.debug;
-        diagnostics.write("INFO", std::format("Keyboard {} gamepad {} debug {}", settings.keyboard,
-                                               settings.gamepad, settings.debug));
+        if (diagnostics.debug) diagnostics.trace(std::format("Keyboard {} gamepad {} debug {} glideWhileMoving {}",
+            settings.keyboard, settings.gamepad, settings.debug, settings.glideWhileMoving));
         for (const auto& error : patches.errors) report(error);
         for (const auto& patch : patches.valid) {
             auto* one = resolve(*data, patch, Item::one);
             auto* two = resolve(*data, patch, Item::two);
-            if (session.catalog.add(patch, one, two))
-                diagnostics.write("INFO", std::format("{} priority {} outer={:08X} inner={:08X}", patch.file,
+            if (session.catalog.add(patch, one, two) && diagnostics.debug)
+                diagnostics.trace(std::format("{} priority {} outer={:08X} inner={:08X}", patch.file,
                     patch.priority, id(one), id(two)));
         }
-        report(std::format("1.3.1 loaded {} pair(s)", session.catalog.size()), false);
+        report(std::format("{}.{}.{} loaded {} pair(s)", release.major(), release.minor(), release.patch(),
+                           session.catalog.size()), false);
         if (!session.catalog.size()) return report("install a JSON patch in SKSE/Plugins/Daisho/Pairs");
         source->AddEventSink<RE::TESEquipEvent>(this);
         source->AddEventSink<RE::TESContainerChangedEvent>(this);

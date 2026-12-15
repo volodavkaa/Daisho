@@ -23,6 +23,7 @@ struct Settings {
     unsigned keyboard{34}; // DirectInput G
     unsigned gamepad{};
     bool debug{};
+    bool glideWhileMoving{true};
     unsigned effectiveKeyboard(float saved) const {
         if (!(saved >= 1.f && saved <= 255.f)) return keyboard;
         const auto scan = static_cast<unsigned>(saved);

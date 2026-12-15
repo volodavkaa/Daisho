@@ -14,13 +14,15 @@ struct Sample {
     Pose pose;
     std::int64_t ms;
     bool gearMenuClosed = false;
+    bool hip = false;
 };
 
 constexpr bool member(Item i) { return i == Item::one || i == Item::two; }
 constexpr Item other(Item i) { return i == Item::one ? Item::two : Item::one; }
-enum class CarryStyle { hip, back };
+enum class CarryStyle { hip, back, rearBelt };
 constexpr CarryStyle requestedStyle(float value) {
-    return value == 1.f ? CarryStyle::back : CarryStyle::hip;
+    if (value == 1.f) return CarryStyle::back;
+    return value == 2.f ? CarryStyle::rearBelt : CarryStyle::hip;
 }
 // MCM змінює бажану посадку. Поточний рух і вся послідовність G
 // мають завершитися з тією посадкою, з якої вони розпочалися.
@@ -31,9 +33,21 @@ constexpr CarryStyle nextStyle(CarryStyle current, CarryStyle requested, Phase p
         return current;
     return requested;
 }
-constexpr int animationSignal(Item item, CarryStyle style = CarryStyle::hip) {
+// true означає гілку Flow з нерухомими піхвами. Вона доступна лише
+// за вибором у settings.json. Вибір зчитується один раз під час запуску.
+// Коли Flow дозволено, тримаємо обрану гілку до завершення всієї зміни G.
+constexpr bool nextMovingHip(bool current, bool moving, CarryStyle style,
+                             Phase phase, Pose pose, bool waitingForGrip, bool glideWhileMoving) {
+    if (style != CarryStyle::hip || glideWhileMoving) return false;
+    if (phase == Phase::off) return moving;
+    if (phase != Phase::idle || waitingForGrip || pose == Pose::drawing || pose == Pose::lowering)
+        return current;
+    return moving;
+}
+constexpr int animationSignal(Item item, CarryStyle style = CarryStyle::hip, bool movingHip = false) {
     if (!member(item)) return 0;
-    return (style == CarryStyle::back ? 2 : 0) + (item == Item::one ? 1 : 2);
+    const int group = style == CarryStyle::hip && movingHip ? 3 : static_cast<int>(style);
+    return 2 * group + (item == Item::one ? 1 : 2);
 }
 
 // Skyrim.esm, EDID Unarmed. Інші записи WEAP із тим самим типом анімації
@@ -70,9 +84,17 @@ struct Controller {
 
     void beginCommand(std::int64_t now, std::int64_t timeout) {
         motionStarted = false;
+        settleUntil = 0;
         retries = 0;
         retryAt = now + 350;
         deadline = now + timeout;
+    }
+
+    // Тільки перехід G з витягнутим мечем. Втрата зразка кисті або
+    // перебудова моделі не повинні скорочувати час повернення піхов.
+    bool returning(std::int64_t now, int delayMs) {
+        if (!settleUntil && delayMs>0) settleUntil = now + delayMs;
+        return now < settleUntil;
     }
 
     bool retryDue(std::int64_t now) const {
@@ -167,12 +189,23 @@ struct Controller {
             beginCommand(s.ms, 6000);
             motionStarted = s.pose == Pose::drawing;
             redraw = false;
-            if (s.pose == Pose::down) return Action::draw;
+            // Сигнал OAR оновиться лише після цього кроку. Даємо графу
+            // побачити новий слот до команди, навіть якщо EquipObject миттєвий.
+            settleUntil = motionStarted ? 0 : s.ms + (s.hip ? 16 : 34);
         } else if (phase == Phase::drawing) {
             if (s.right != selected || s.pose == Pose::lowering ||
                 (motionStarted && s.pose == Pose::down)) return resume(s.right);
-            if (s.pose == Pose::drawing) motionStarted = true;
+            if (s.pose == Pose::drawing) {
+                motionStarted = true;
+                settleUntil = 0;
+            }
             if (s.pose == Pose::up) return resume(s.right, Action::ready);
+            if (settleUntil) {
+                if (s.ms < settleUntil) return Action::none;
+                settleUntil = 0;
+                retryAt = s.ms + 350;
+                return Action::draw;
+            }
             return retry(s, Action::draw);
         }
         return Action::none;

@@ -76,6 +76,8 @@ Settings readSettings(const fs::path& path) {
             result.gamepad = code->second;
         } else if (key == L"debug") {
             result.debug = obj.GetNamedBoolean(key);
+        } else if (key == L"glideWhileMoving") {
+            result.glideWhileMoving = obj.GetNamedBoolean(key);
         } else throw std::invalid_argument("unknown setting " + to_string(key));
     }
     return result;

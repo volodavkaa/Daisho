@@ -36,6 +36,9 @@ struct Frame {
     std::int64_t ms;
     bool pressed{}, closed{}, dirty{}, inputBlocked{};
     std::uint32_t menuEquip{};
+    bool returningToBelt{};
+    bool hip{};
+    int returnDelayMs{};
 };
 
 enum class Shown { ok, unavailable, badModel };
@@ -106,14 +109,20 @@ public:
         const bool manual = active && !empty && (recovery || control.phase == Phase::idle) &&
                             (menuTarget == f.right || (lastRight && lastRight != f.right));
         if (!empty && (manual || !recovery)) menuTarget = 0;
-        if (f.closed || f.inputBlocked || queuedRight != f.right || f.ms >= queuedUntil)
-            queuedRight = 0;
         const bool stable = f.pose == Pose::down || f.pose == Pose::up;
-        const bool dispatch = queued() && control.phase == Phase::idle && stable &&
-                              !view.waitingForGrip(control.selected, f.pose);
-        const bool beforeEquip = control.phase == Phase::lowering && f.pose == Pose::down;
-        bool pressed = f.pressed;
-        bool rescan = manual || f.dirty || f.closed || f.right != observed || f.pressed || beforeEquip ||
+        // Утримуємо блокування протягом усієї зміни, навіть між двома
+        // кліпами й після раннього kDrawn, поки кріплення ще рухається.
+        const bool free = stable && (control.phase == Phase::off || control.phase == Phase::idle || recovery) &&
+                          !view.waitingForGrip(control.selected, f.pose);
+        if (!free || f.closed || f.inputBlocked || queuedRight != f.right || f.ms >= queuedUntil)
+            queuedRight = 0;
+        const bool dispatch = queued() && control.phase == Phase::idle;
+        const bool returned = control.phase == Phase::lowering && f.pose == Pose::down;
+        const bool settling = returned && (control.returning(f.ms, f.returnDelayMs) ||
+                                            view.waitingForGrip(control.previous, f.pose));
+        const bool beforeEquip = returned && !settling;
+        bool pressed = f.pressed && free;
+        bool rescan = manual || f.dirty || f.closed || f.right != observed || pressed || beforeEquip ||
                       dispatch || control.retryDue(f.ms) || f.ms >= checkAt;
         for (;;) {
             if (rescan) {
@@ -148,10 +157,8 @@ public:
                 }
                 return cancel();
             }
-            // Одне натискання для поточної пари. Поки триває власне перемикання,
-            // повторні натискання не ставлять у чергу зворотну зміну.
-            const bool canQueue = control.phase == Phase::idle || control.phase == Phase::off || recovery;
-            if (pressed && canQueue && !queued() && !f.inputBlocked && hands.freeLeft && member(hands.right)) {
+            // Зберігаємо лише натискання у спокої, поки реєструється нова пара.
+            if (pressed && !queued() && !f.inputBlocked && hands.freeLeft && member(hands.right)) {
                 queuedRight = f.right;
                 queuedUntil = f.ms + 2500;
             }
@@ -159,8 +166,12 @@ public:
             const bool key = queued() && !f.closed && control.phase == Phase::idle &&
                              control.selected == hands.right && stable && !view.waitingForGrip(hands.right, f.pose);
             const bool starting = control.phase == Phase::off;
+            // Якщо kSheathed випередив кінець W3, спершу даємо кріпленню
+            // повернутися на пояс. Показ нижче й далі отримує справжню позу.
+            const bool transientUp = f.returningToBelt && f.pose==Pose::up && control.motionStarted;
+            const auto controlPose = (settling || transientUp) && control.phase == Phase::lowering ? Pose::lowering : f.pose;
             const auto action = control.step({true, true, hands.freeLeft && !f.inputBlocked,
-                                              key, hands.right, f.pose, f.ms, f.closed});
+                                              key, hands.right, controlPose, f.ms, f.closed, f.hip});
             if (key && (action == Action::lower || action == Action::equip)) queuedRight = 0;
             if (action == Action::stop || control.phase == Phase::off || control.phase == Phase::blocked)
                 return cancel();

@@ -57,7 +57,7 @@ public:
     }
 
     Visibility step(Item right, Pose pose, Attachment native, GripMatch grip, std::int64_t now,
-                    bool weaponDraw = false) {
+                    bool weaponDraw = false, Attachment animated = Attachment::unknown, bool movingHip = false) {
         fallback = usedMarker = false;
         if (!member(right)) {
             *this = {};
@@ -71,7 +71,25 @@ public:
             holding = pose == Pose::up || pose == Pose::lowering;
             lastSample = now;
         }
-        if (pose == Pose::down) {
+        if (movingHip) {
+            // Хода змінює відстань від кисті до нерухомих піхов.
+            // Не вгадуємо контакт за цією відстанню або часом. Якщо
+            // маркер загублено, остаточне рішення залишається за грою.
+            if (pose==Pose::down) holding=false;
+            else if (pose==Pose::up) holding=true;
+            else if (pose==Pose::lowering && native==Attachment::belt) holding=false;
+            else if (pose==Pose::drawing && weaponDraw && previous==Pose::drawing)
+                holding=usedMarker=true;
+            resetApproach();
+        } else if (animated != Attachment::unknown) {
+            // Зміна напряму до контакту не означає, що попередній рух
+            // завершився. Даємо Glide перемістити модель тільки в напрямку
+            // поточного руху. Для стабільного стану враховуємо скасування.
+            if (pose==Pose::drawing) holding |= animated==Attachment::hand;
+            else if (pose==Pose::lowering) holding &= animated!=Attachment::belt;
+            else holding = animated==Attachment::hand;
+            resetApproach();
+        } else if (pose == Pose::down) {
             holding = false;
             resetApproach();
         } else if (pose == Pose::lowering) {
